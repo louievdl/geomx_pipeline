@@ -1,0 +1,51 @@
+#### `r tab_name`
+
+```{r render-stacked-plot-grid, fig.width=7, fig.height=7, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+required_objects <- c("tab_name", "plt1", "btm_row")
+missing_objects <- required_objects[
+  !vapply(required_objects, exists, logical(1), inherits = TRUE)
+]
+if (length(missing_objects)) {
+  stop(
+    "plotgrid1_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (length(tab_name) != 1L || is.na(tab_name) || !nzchar(as.character(tab_name))) {
+  stop("tab_name must be one non-empty value.", call. = FALSE)
+}
+
+is_supported_plot <- function(x) {
+  inherits(x, c("ggplot", "grob", "gtable", "ggarrange"))
+}
+invalid_plot_names <- c("plt1", "btm_row")[
+  !vapply(list(plt1, btm_row), is_supported_plot, logical(1))
+]
+if (length(invalid_plot_names)) {
+  stop(
+    "Unsupported plot object(s): ",
+    paste(invalid_plot_names, collapse = ", "),
+    ". Expected ggplot/grid-compatible objects.",
+    call. = FALSE
+  )
+}
+
+stacked_plot <- cowplot::plot_grid(
+  plt1,
+  btm_row,
+  ncol = 1,
+  labels = c("A", "")
+)
+print(stacked_plot)
+```
+
+```{r plotgrid-supplementary-text, results='asis', echo=FALSE}
+if (exists("supp_file_text", inherits = TRUE)) {
+  supplementary_text <- get("supp_file_text", inherits = TRUE)
+  if (length(supplementary_text) && !all(is.na(supplementary_text))) {
+    cat(paste(as.character(supplementary_text), collapse = "\n"), "\n")
+  }
+}
+```

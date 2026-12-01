@@ -1,0 +1,220 @@
+<!--
+Optional fixed-effects differential-expression helper.
+
+This child defines fixedModelDE(), a limma-based function that fits one fixed
+factor and returns pairwise contrast tables in the list-matrix structure used by
+legacy GeoMx analysis code. It does not replace variancePartition::dream for
+repeated-measures, nested, blocked, or other correlated-sample designs.
+-->
+
+```{r define-fixed-effect-de-helper, include=FALSE, message=FALSE, warning=FALSE}
+required_packages <- c("Biobase", "limma")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages)) {
+  stop(
+    "fixed_effect_de_child.Rmd requires the following packages: ",
+    paste(missing_packages, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+fixedModelDE <- function(
+  object,
+  elt,
+  groupVar = "Location",
+  subset_idx = NULL,
+  contrast_direction = c("forward", "reverse"),
+  pAdjust = "BY"
+) {
+  contrast_direction <- match.arg(contrast_direction)
+
+  if (length(elt) != 1L || is.na(elt) || !nzchar(elt)) {
+    stop("elt must name one assay-data matrix.", call. = FALSE)
+  }
+  if (length(groupVar) != 1L || is.na(groupVar) || !nzchar(groupVar)) {
+    stop("groupVar must name one sample-metadata column.", call. = FALSE)
+  }
+  if (length(pAdjust) != 1L || !pAdjust %in% stats::p.adjust.methods) {
+    stop(
+      "pAdjust must be one of: ",
+      paste(stats::p.adjust.methods, collapse = ", "),
+      call. = FALSE
+    )
+  }
+
+  expression_matrix <- Biobase::assayDataElement(object, elt = elt)
+  sample_metadata <- Biobase::pData(object)
+
+  if (!is.matrix(expression_matrix) || !is.numeric(expression_matrix)) {
+    stop("The selected assay-data element must be a numeric matrix.", call. = FALSE)
+  }
+  if (ncol(expression_matrix) != nrow(sample_metadata)) {
+    stop(
+      "The assay matrix and sample metadata have incompatible dimensions: ",
+      ncol(expression_matrix), " samples versus ", nrow(sample_metadata),
+      " metadata rows.",
+      call. = FALSE
+    )
+  }
+  if (!groupVar %in% names(sample_metadata)) {
+    stop("groupVar is absent from sample metadata: ", groupVar, call. = FALSE)
+  }
+
+  if (!is.null(subset_idx)) {
+    if (is.logical(subset_idx)) {
+      if (length(subset_idx) != ncol(expression_matrix) || anyNA(subset_idx)) {
+        stop(
+          "A logical subset_idx must have one non-missing value per sample.",
+          call. = FALSE
+        )
+      }
+      selected_samples <- which(subset_idx)
+    } else if (is.numeric(subset_idx)) {
+      if (anyNA(subset_idx) || any(subset_idx != as.integer(subset_idx)) ||
+          any(subset_idx < 1L) || any(subset_idx > ncol(expression_matrix))) {
+        stop("Numeric subset_idx values must be valid sample indices.", call. = FALSE)
+      }
+      selected_samples <- unique(as.integer(subset_idx))
+    } else {
+      stop("subset_idx must be NULL, logical, or numeric.", call. = FALSE)
+    }
+
+    expression_matrix <- expression_matrix[, selected_samples, drop = FALSE]
+    sample_metadata <- sample_metadata[selected_samples, , drop = FALSE]
+  }
+
+  if (ncol(expression_matrix) < 2L) {
+    stop("At least two samples are required.", call. = FALSE)
+  }
+  if (any(!is.finite(expression_matrix))) {
+    stop("The selected assay matrix contains missing or non-finite values.", call. = FALSE)
+  }
+
+  group <- droplevels(factor(sample_metadata[[groupVar]]))
+  if (anyNA(group)) {
+    stop("groupVar contains missing values after subsetting.", call. = FALSE)
+  }
+  group_levels <- levels(group)
+  if (length(group_levels) < 2L) {
+    stop("At least two observed groupVar levels are required.", call. = FALSE)
+  }
+  group_counts <- table(group)
+  if (any(group_counts < 2L)) {
+    warning(
+      "One or more group levels have fewer than two samples: ",
+      paste(names(group_counts)[group_counts < 2L], collapse = ", ")
+    )
+  }
+
+  design <- stats::model.matrix(~ 0 + group)
+  colnames(design) <- make.names(group_levels, unique = TRUE)
+  if (qr(design)$rank < ncol(design)) {
+    stop("The fixed-effects design matrix is not full rank.", call. = FALSE)
+  }
+
+  level_pairs <- utils::combn(seq_along(group_levels), 2L, simplify = FALSE)
+  contrast_matrix <- matrix(
+    0,
+    nrow = ncol(design),
+    ncol = length(level_pairs),
+    dimnames = list(colnames(design), character(length(level_pairs)))
+  )
+
+  for (contrast_index in seq_along(level_pairs)) {
+    pair <- level_pairs[[contrast_index]]
+    first_level <- pair[1]
+    second_level <- pair[2]
+
+    if (contrast_direction == "forward") {
+      numerator <- second_level
+      denominator <- first_level
+    } else {
+      numerator <- first_level
+      denominator <- second_level
+    }
+
+    contrast_matrix[numerator, contrast_index] <- 1
+    contrast_matrix[denominator, contrast_index] <- -1
+    colnames(contrast_matrix)[contrast_index] <- paste0(
+      group_levels[numerator], " - ", group_levels[denominator]
+    )
+  }
+
+  fit <- limma::lmFit(expression_matrix, design)
+  fit <- limma::contrasts.fit(fit, contrasts = contrast_matrix)
+  fit <- limma::eBayes(fit)
+
+  gene_ids <- rownames(expression_matrix)
+  if (is.null(gene_ids)) {
+    gene_ids <- paste0("feature_", seq_len(nrow(expression_matrix)))
+  }
+  gene_ids <- make.unique(as.character(gene_ids))
+
+  log_fold_change <- as.matrix(fit$coefficients)
+  t_statistic <- as.matrix(fit$t)
+  p_value <- as.matrix(fit$p.value)
+
+  # In a contrast fit, stdev.unscaled has one column per contrast. Multiplying
+  # each row by the square root of its posterior residual variance yields the
+  # moderated standard errors corresponding to the reported t statistics.
+  standard_error <- as.matrix(fit$stdev.unscaled) * sqrt(fit$s2.post)
+
+  if (is.null(dim(p_value))) {
+    p_value <- matrix(
+      p_value,
+      nrow = nrow(expression_matrix),
+      dimnames = list(gene_ids, colnames(contrast_matrix))
+    )
+  }
+  adjusted_p_value <- apply(
+    p_value,
+    2L,
+    stats::p.adjust,
+    method = pAdjust
+  )
+  if (is.null(dim(adjusted_p_value))) {
+    adjusted_p_value <- matrix(
+      adjusted_p_value,
+      ncol = 1L,
+      dimnames = dimnames(p_value)
+    )
+  }
+
+  degrees_of_freedom <- fit$df.total
+  if (length(degrees_of_freedom) == 1L) {
+    degrees_of_freedom <- rep(degrees_of_freedom, nrow(expression_matrix))
+  }
+
+  contrast_tables <- lapply(seq_len(nrow(expression_matrix)), function(gene_index) {
+    data.frame(
+      Estimate = as.numeric(log_fold_change[gene_index, ]),
+      `Std. Error` = as.numeric(standard_error[gene_index, ]),
+      df = rep(as.numeric(degrees_of_freedom[gene_index]), ncol(contrast_matrix)),
+      `t value` = as.numeric(t_statistic[gene_index, ]),
+      `Pr(>|t|)` = as.numeric(p_value[gene_index, ]),
+      FDR = as.numeric(adjusted_p_value[gene_index, ]),
+      row.names = colnames(contrast_matrix),
+      check.names = FALSE
+    )
+  })
+  names(contrast_tables) <- gene_ids
+
+  # Preserve the legacy return interface expected by code using out["lsmeans", ].
+  output <- matrix(
+    vector("list", length(contrast_tables)),
+    nrow = 1L,
+    ncol = length(contrast_tables),
+    dimnames = list("lsmeans", gene_ids)
+  )
+  output[1L, ] <- contrast_tables
+
+  attr(output, "design") <- design
+  attr(output, "contrasts") <- contrast_matrix
+  attr(output, "fit") <- fit
+  attr(output, "group_variable") <- groupVar
+  attr(output, "p_adjust_method") <- pAdjust
+  output
+}
+```

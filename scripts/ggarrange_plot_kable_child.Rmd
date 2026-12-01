@@ -1,0 +1,110 @@
+#### `r tab_name`
+
+```{r arrange-plots-and-prepare-message, fig.width=10, fig.height=max(3.3, (10 / max(1, length(fig_list))) * ceiling(length(fig_list) / min(length(fig_list), 5))), results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+required_objects <- c(
+  "tab_name", "fig_list", "common_legend_pos", "outfile_name",
+  "top_n", "plot_df_sorted"
+)
+missing_objects <- required_objects[
+  !vapply(required_objects, exists, logical(1), inherits = TRUE)
+]
+if (length(missing_objects)) {
+  stop(
+    "ggarrange_plot_kable_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (length(tab_name) != 1L || is.na(tab_name) || !nzchar(as.character(tab_name))) {
+  stop("tab_name must be one non-empty value.", call. = FALSE)
+}
+if (!is.list(fig_list) || !length(fig_list)) {
+  stop("fig_list must be a non-empty list of plots.", call. = FALSE)
+}
+valid_plot <- vapply(
+  fig_list,
+  function(x) inherits(x, c("ggplot", "grob", "gtable", "ggarrange")),
+  logical(1)
+)
+if (!all(valid_plot)) {
+  stop(
+    "fig_list contains unsupported objects at position(s): ",
+    paste(which(!valid_plot), collapse = ", "),
+    call. = FALSE
+  )
+}
+
+allowed_legend_positions <- c("", "top", "bottom", "left", "right", "none")
+if (length(common_legend_pos) != 1L || is.na(common_legend_pos) ||
+    !common_legend_pos %in% allowed_legend_positions) {
+  stop(
+    "common_legend_pos must be empty or one of: ",
+    paste(allowed_legend_positions[-1], collapse = ", "),
+    call. = FALSE
+  )
+}
+if (length(outfile_name) != 1L || is.na(outfile_name) || !nzchar(outfile_name)) {
+  stop("outfile_name must be one non-empty path.", call. = FALSE)
+}
+if (length(top_n) != 1L || is.na(top_n) || top_n < 0 || top_n != as.integer(top_n)) {
+  stop("top_n must be one non-negative integer.", call. = FALSE)
+}
+if (!is.data.frame(plot_df_sorted)) {
+  plot_df_sorted <- as.data.frame(plot_df_sorted, check.names = FALSE)
+}
+
+number_of_columns <- min(length(fig_list), 5L)
+number_of_rows <- ceiling(length(fig_list) / number_of_columns)
+use_common_legend <- nzchar(common_legend_pos) && common_legend_pos != "none"
+legend_position <- if (use_common_legend) common_legend_pos else NULL
+
+arranged_plot <- ggpubr::ggarrange(
+  plotlist = fig_list,
+  nrow = number_of_rows,
+  ncol = number_of_columns,
+  labels = "AUTO",
+  common.legend = use_common_legend,
+  legend = legend_position
+)
+print(arranged_plot)
+
+out_msg <- paste0("See ", outfile_name, " for results.")
+```
+
+```{r display-and-export-result-table, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+if (top_n > 0L) {
+  rows_to_show <- min(as.integer(top_n), nrow(plot_df_sorted))
+  if (rows_to_show > 0L) {
+    cat(
+      knitr::kable(
+        plot_df_sorted[seq_len(rows_to_show), , drop = FALSE],
+        digits = 3,
+        caption = paste0("Top ", rows_to_show, " results"),
+        row.names = FALSE
+      ),
+      sep = "\n"
+    )
+  } else {
+    cat("No result rows were available for the requested table.\n")
+  }
+
+  out_txt <- sub("\\.pdf$", ".txt", outfile_name, ignore.case = TRUE)
+  if (identical(out_txt, outfile_name)) out_txt <- paste0(outfile_name, ".txt")
+  dir.create(dirname(out_txt), recursive = TRUE, showWarnings = FALSE)
+  utils::write.table(
+    plot_df_sorted,
+    file = out_txt,
+    col.names = TRUE,
+    row.names = FALSE,
+    quote = FALSE,
+    sep = "\t"
+  )
+  out_msg <- paste0(
+    "See ", outfile_name,
+    " and the accompanying table in ", out_txt,
+    " for results."
+  )
+}
+cat(out_msg, "\n")
+```

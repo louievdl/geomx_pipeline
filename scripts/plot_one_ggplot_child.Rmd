@@ -1,0 +1,32 @@
+#### `r tab_name`
+
+```{r render-one-ggplot, fig.width=10, fig.height=7, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+required_objects <- c("tab_name", "p")
+missing_objects <- required_objects[
+  !vapply(required_objects, exists, logical(1), inherits = TRUE)
+]
+if (length(missing_objects)) {
+  stop(
+    "plot_one_ggplot_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (length(tab_name) != 1L || is.na(tab_name) || !nzchar(as.character(tab_name))) {
+  stop("tab_name must be one non-empty value.", call. = FALSE)
+}
+
+supported_plot <-
+  inherits(p, c("ggplot", "grob", "gtable", "ggarrange")) ||
+  inherits(p, "htmlwidget")
+if (!supported_plot) {
+  stop(
+    "p must be a ggplot-compatible object, grid object, arranged figure, or htmlwidget; received class: ",
+    paste(class(p), collapse = "/"),
+    call. = FALSE
+  )
+}
+
+print(p)
+```

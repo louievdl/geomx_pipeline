@@ -1,0 +1,61 @@
+#### `r tab_name`
+
+```{r render-barplot, fig.width=6, fig.height=4, warning=FALSE, message=FALSE, echo=FALSE}
+required_objects <- c(
+  "tab_name", "p1", "kable_table", "pdf_name_1", "table_name_1"
+)
+missing_objects <- required_objects[
+  !vapply(required_objects, exists, logical(1), inherits = TRUE)
+]
+if (length(missing_objects)) {
+  stop(
+    "barplot_and_kable_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (length(tab_name) != 1L || is.na(tab_name) || !nzchar(as.character(tab_name))) {
+  stop("tab_name must be one non-empty value.", call. = FALSE)
+}
+if (!inherits(p1, c("ggplot", "grob", "gtable", "ggarrange"))) {
+  stop(
+    "p1 must be a ggplot/grid-compatible object; received class: ",
+    paste(class(p1), collapse = "/"),
+    call. = FALSE
+  )
+}
+if (!is.data.frame(kable_table) && !is.matrix(kable_table)) {
+  kable_table <- as.data.frame(kable_table, check.names = FALSE)
+}
+for (path_object in c("pdf_name_1", "table_name_1")) {
+  path_value <- get(path_object, inherits = TRUE)
+  if (length(path_value) != 1L || is.na(path_value) || !nzchar(as.character(path_value))) {
+    stop(path_object, " must be one non-empty path.", call. = FALSE)
+  }
+}
+
+print(p1)
+```
+
+```{r render-barplot-table, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+if (nrow(kable_table) > 0L) {
+  cat(
+    knitr::kable(
+      kable_table,
+      row.names = FALSE
+    ),
+    sep = "\n"
+  )
+} else {
+  cat("No rows were available for this summary table.\n")
+}
+```
+
+```{r report-barplot-files, results='asis', echo=FALSE}
+cat(
+  "See supplementary PDF ", pdf_name_1,
+  " and the accompanying table in ", table_name_1, ".\n",
+  sep = ""
+)
+```

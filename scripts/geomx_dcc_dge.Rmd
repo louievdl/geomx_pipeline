@@ -1,0 +1,1422 @@
+---
+title: "Quality control and differential expression analysis of GeoMx DCC counts"
+author: "`r params$proj_author`"
+date: "`r format(Sys.time(), '%Y-%m-%d %H:%M:%S')`"
+code_author: "Louie van de Lagemaat"
+output:
+  html_document:
+    theme: cerulean
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    self_contained: false
+params:
+  proj_author: "Analyst"
+  rmd_dir: "."
+  proj_script_dir: "."
+  dcc_dir: "data"
+  pkc_file: "pkc/GeoMx_Hs_CTA_v1.0.pkc"
+  metadata_dir: "metadata"
+  metadata_sheet: "metadata"
+  metadata_protocol_cols: ["Aoi", "Roi"]
+  metadata_expdata_cols: ["Panel"]
+  qc_minSegmentReads: 1000
+  qc_percentTrimmed: 80
+  qc_percentStitched: 80
+  qc_percentAligned: 75
+  qc_percentSaturation: 30
+  qc_minNegativeCount: 1
+  qc_maxNTCCount: 9000
+  qc_minNuclei: 20
+  qc_minArea: 1000
+  qc_vars: "Trimmed (%),Stitched (%),Aligned (%),Saturated (%),Area,Nuclei"
+  qc_varThresh: "80,80,75,50,1000,20"
+  qc_genesPerSampleThreshGe: 0.01
+  qc_samplesPerGeneThreshGe: 0.05
+  var1: "PrimaryGroup:Reference,Comparison"
+  var2s: "SegmentClass:Reference,Comparison"
+  random_var: "Subject"
+  indiv_id_var: "Subject"
+  sample_id_var: "Sample_ID"
+  do_enrichment: "false"
+  msig_org: "human"
+  msig_cats: "C2,C5,H"
+  kegg_org: "hsa"
+  org_db: "org.Hs.eg.db"
+  ncbi_key: "ENTREZID"
+  lfc_thresh: 0.5
+  fdr_thresh: 0.25
+  out_dir: "results"
+  user_gene_lists_file: ""
+  threads: 1
+  de_engine: "dream"
+  contrast_text: ""
+  combi_sep: "_"
+  dream_ddf: "adaptive"
+  dream_REML: true
+  dream_useWeights: true
+  heatmap_top_n: 50
+  volcano_label_top_n: 30
+abstract2: ""
+---
+
+<!--
+QC cutoffs are applied in the following way:
+
+functions called by setSeqQCFlags:
+setLowReadFlags    compares cutoff "minSegmentReads"   to col "Raw",                               outputs a logical in col "LowReads"
+setTrimmedFlags    compares cutoff "percentTrimmed"    to col "Trimmed" / col "Raw",               outputs a % value in col "Trimmed (%)" and a logical in col "LowTrimmed"
+setStitchedFlags   compares cutoff "percentStitched"   to col "Stitched" / col "Raw",              outputs a value in col "Stitched (%)" and a logical in col "LowStitched"
+setAlignedFlags    compares cutoff "percentAligned"    to col "Aligned" / col "Raw",               outputs a value in col "Aligned (%)" and a logical in col "LowAligned"
+setSaturationFlags compares cutoff "percentSaturation" to col "DeduplicatedReads" / col "Aligned", outputs a value in col "Saturated (%)" and a logical in col "LowSaturation"
+
+functions called by setBackgroundQCFlags:
+setLowNegFlags     compares cutoff "minNegativeCount"  to geomean of neg probes,                   outputs a logical in col "LowNegatives"
+setHighNTCFlags    compares cutoff "maxNTCCount"       to col "NTC",                               outputs a logical in col "HighNTC"
+
+functions called by setGeoMxQCFlags:
+setNucleiFlags     compares cutoff "minNuclei"         to col "nuclei",                            outputs a logical in col "LowNuclei"
+setAreaFlags       compares cutoff "minArea"           to col "area",                              outputs a logical in col "LowArea"
+-->
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  fig.keep = "high", fig.show = "asis", echo = FALSE, message = FALSE,
+  warning = NA, results = FALSE, fig.width = 10, fig.height = 10,
+  fig.path = "figure-html/"
+)
+knitr::opts_knit$set(root.dir = params_out_dir, base.dir = params_out_dir)
+options(knitr.duplicate.label = "allow")
+
+required_parameter_names <- c(
+  "proj_author", "rmd_dir", "proj_script_dir", "dcc_dir", "pkc_file",
+  "metadata_dir", "metadata_sheet", "metadata_protocol_cols",
+  "metadata_expdata_cols", "qc_minSegmentReads", "qc_percentTrimmed",
+  "qc_percentStitched", "qc_percentAligned", "qc_percentSaturation",
+  "qc_minNegativeCount", "qc_maxNTCCount", "qc_minNuclei", "qc_minArea",
+  "qc_vars", "qc_varThresh", "qc_genesPerSampleThreshGe",
+  "qc_samplesPerGeneThreshGe", "var1", "var2s", "random_var",
+  "indiv_id_var", "sample_id_var", "do_enrichment", "msig_org",
+  "msig_cats", "kegg_org", "org_db", "ncbi_key", "lfc_thresh",
+  "fdr_thresh", "out_dir", "user_gene_lists_file", "threads",
+  "de_engine", "contrast_text", "combi_sep", "dream_ddf", "dream_REML",
+  "dream_useWeights", "heatmap_top_n", "volcano_label_top_n"
+)
+missing_parameter_names <- setdiff(required_parameter_names, names(params))
+if (length(missing_parameter_names)) stop("Missing required parameters: ", paste(missing_parameter_names, collapse = ", "), call. = FALSE)
+
+for (parameter_name in required_parameter_names) {
+  assign(paste0("params_", parameter_name), params[[parameter_name]], envir = knitr::knit_global())
+}
+qc_minSegmentReads <- as.numeric(params_qc_minSegmentReads)
+qc_percentTrimmed <- as.numeric(params_qc_percentTrimmed)
+qc_percentStitched <- as.numeric(params_qc_percentStitched)
+qc_percentAligned <- as.numeric(params_qc_percentAligned)
+qc_percentSaturation <- as.numeric(params_qc_percentSaturation)
+qc_minNegativeCount <- as.numeric(params_qc_minNegativeCount)
+qc_maxNTCCount <- as.numeric(params_qc_maxNTCCount)
+qc_minNuclei <- as.numeric(params_qc_minNuclei)
+qc_minArea <- as.numeric(params_qc_minArea)
+qc_vars <- trimws(strsplit(params_qc_vars, ",", fixed = TRUE)[[1]])
+qc_varThresh <- as.numeric(trimws(strsplit(params_qc_varThresh, ",", fixed = TRUE)[[1]]))
+qc_genesPerSampleThreshGe <- as.numeric(params_qc_genesPerSampleThreshGe)
+qc_samplesPerGeneThreshGe <- as.numeric(params_qc_samplesPerGeneThreshGe)
+if (length(qc_vars) != length(qc_varThresh)) stop("qc_vars and qc_varThresh must have equal lengths.", call. = FALSE)
+
+parse_factor_spec <- function(specification, label) {
+  pieces <- strsplit(specification, ":", fixed = TRUE)[[1]]
+  if (length(pieces) != 2L) stop(label, " must use name:level1,level2 syntax.", call. = FALSE)
+  levels <- trimws(strsplit(pieces[2], ",", fixed = TRUE)[[1]])
+  if (length(levels) < 2L) stop(label, " must define at least two levels.", call. = FALSE)
+  list(name = trimws(pieces[1]), levels = gsub(" ", "_", levels, fixed = TRUE))
+}
+var1_definition <- parse_factor_spec(params_var1, "var1")
+params_var1_levels <- var1_definition$levels
+params_var1 <- var1_definition$name
+params_varname <- params_var1
+params_var2s_tmp <- trimws(strsplit(params_var2s, ";", fixed = TRUE)[[1]])
+var2_definitions <- lapply(params_var2s_tmp, parse_factor_spec, label = "var2s")
+params_var2s <- vapply(var2_definitions, `[[`, character(1), "name")
+params_var2s_levels <- lapply(var2_definitions, `[[`, "levels")
+names(params_var2s_levels) <- params_var2s
+params_random_var_split <- if (!nzchar(params_random_var)) character() else all.vars(stats::as.formula(paste("~", params_random_var)))
+expt_vars <- unique(c(params_indiv_id_var, params_random_var_split, params_var1, params_var2s))
+
+params_msig_org <- params_msig_org
+params_msig_cats <- params_msig_cats
+params_kegg_org <- params_kegg_org
+params_org_db <- params_org_db
+params_ncbi_key <- params_ncbi_key
+params_lfc_thresh <- as.numeric(params_lfc_thresh)
+params_fdr_thresh <- as.numeric(params_fdr_thresh)
+params_threads <- as.integer(params_threads)
+params_heatmap_top_n <- as.integer(params_heatmap_top_n)
+params_volcano_label_top_n <- as.integer(params_volcano_label_top_n)
+if (!params_de_engine %in% c("dream", "mixedModelDE")) stop("de_engine must be dream or mixedModelDE.", call. = FALSE)
+dir.create(params_out_dir, recursive = TRUE, showWarnings = FALSE)
+
+analysis_parameters <- mget(ls(pattern = "^params_", envir = knitr::knit_global()), envir = knitr::knit_global())
+genes_of_interest <- data.frame(term = character(), gene = character())
+if (nzchar(params_user_gene_lists_file)) {
+  user_lists_df <- read.delim(params_user_gene_lists_file, check.names = FALSE, fill = TRUE)
+  names(user_lists_df) <- gsub(" ", "_", names(user_lists_df), fixed = TRUE)
+  genes_of_interest <- do.call(rbind, lapply(names(user_lists_df), function(list_name) {
+    genes <- as.character(user_lists_df[[list_name]])
+    genes <- genes[!is.na(genes) & nzchar(genes)]
+    data.frame(term = list_name, gene = genes, stringsAsFactors = FALSE)
+  }))
+}
+```
+
+## Overview
+
+The report imports GeoMx DCC counts with `GeomxTools`, applies segment and probe quality control, aggregates probes to targets, filters by limit-of-quantification detection, compares normalisation strategies, visualises sample structure, and performs differential expression with either `variancePartition::dream` or the retained `GeomxTools::mixedModelDE` route. Existing helper and child-document interfaces are preserved.
+
+
+```{r load-libraries, include=FALSE}
+required_packages <- c(
+  "GeomxTools", "knitr", "dplyr", "ggforce", "networkD3", "tidyr",
+  "ggplot2", "scales", "reshape2", "cowplot", "umap", "Rtsne",
+  "pheatmap", "ggsankey", "ggplotify", "ggpubr", "edgeR",
+  "variancePartition", "limma", "lme4", "openxlsx", "assertthat",
+  "ggrepel", "RColorBrewer"
+)
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) stop("Required packages are unavailable: ", paste(missing_packages, collapse = ", "), call. = FALSE)
+suppressPackageStartupMessages({
+  library(GeomxTools); library(dplyr); library(ggforce); library(tidyr)
+  library(ggplot2); library(cowplot); library(edgeR); library(variancePartition)
+  library(limma); library(openxlsx); library(ggsankey)
+})
+```
+
+
+<!--## Read data -->
+
+```{r read data, echo=FALSE}
+DCCFiles <- list.files(params_dcc_dir, pattern = ".dcc$", full.names = T, recursive = T)
+
+if (grepl(".zip$", params_pkc_file)) {
+  PKCFiles <- unzip(params_pkc_file, exdir = gsub(".zip$", "", params_pkc_file)) # two files, one in a __MACOSX subfolder
+  PKCFiles <- grep("/__MACOSX/", PKCFiles, fixed = T, value = T, invert = T)
+} else {
+  PKCFiles <- params_pkc_file
+}
+
+SampleAnnotationFile <- list.files(params_metadata_dir, pattern = ".xlsx$", full.names = T, recursive = T)
+
+  DccData <-
+    readNanoStringGeoMxSet(dccFiles = DCCFiles,
+                           pkcFiles = PKCFiles,
+                           phenoDataFile = SampleAnnotationFile,
+                           phenoDataSheet = params_metadata_sheet,
+                           phenoDataDccColName = params_sample_id_var,
+                           protocolDataColNames = params_metadata_protocol_cols,
+                           experimentDataColNames = params_metadata_expdata_cols)
+
+  if (length(which(colnames(pData(DccData)) == "slide name")) > 0) colnames(pData(DccData))[colnames(pData(DccData)) == "slide name"] <- "Slide Name"
+  if (length(which(colnames(pData(DccData)) == "segment")) > 0) colnames(pData(DccData))[colnames(pData(DccData)) == "segment"]    <- "Segment"
+  if (length(which(colnames(pData(DccData)) == "area")) > 0) colnames(pData(DccData))[colnames(pData(DccData)) == "area"]       <- "Area"
+  if (length(which(colnames(pData(DccData)) == "nuclei")) > 0) colnames(pData(DccData))[colnames(pData(DccData)) == "nuclei"]     <- "Nuclei"
+  if (length(which(colnames(pData(DccData)) == "class")) > 0) colnames(pData(DccData))[colnames(pData(DccData)) == "class"]      <- "Class" # expt specific?
+  if (length(which(colnames(pData(DccData)) == "region")) > 0) colnames(pData(DccData))[colnames(pData(DccData)) == "region"]     <- "Region" # expt specific?
+  if (length(which(colnames(pData(DccData)) == "pathology")) > 0) colnames(pData(DccData))[colnames(pData(DccData)) == "pathology"]  <- "Pathology" # expt specific?
+  if (length(which(colnames(protocolData(DccData)) == "roi")) > 0) colnames(protocolData(DccData))[colnames(protocolData(DccData)) == "roi"] <- "Roi"
+  if (length(which(colnames(protocolData(DccData)) == "aoi")) > 0) colnames(protocolData(DccData))[colnames(protocolData(DccData)) == "aoi"] <- "Aoi"
+  if (length(which(colnames(protocolData(DccData)) == "umiQ30")) > 0) colnames(protocolData(DccData))[colnames(protocolData(DccData)) == "umiQ30"] <- "UmiQ30"
+  if (length(which(colnames(protocolData(DccData)) == "rtsQ30")) > 0) colnames(protocolData(DccData))[colnames(protocolData(DccData)) == "rtsQ30"] <- "RtsQ30"
+  if (length(which(colnames(pData(DccData)) == params_var1)) > 0) {
+    pData(DccData)[,params_var1] <- factor(gsub(" ", "_", pData(DccData)[,params_var1]), levels = rev(params_var1_levels)) # REV IS TO TRICK MIXEDMODELDE INTO EVALUATING CONTRAST IN CORRECT ORIENTATION
+
+  }
+  
+  DccData <- DccData[, !is.na(pData(DccData)$Area)]
+  DccData <- DccData[, pData(DccData)$Area > 0]
+
+  ### next paragraphs compensate for a bug in GeomxTools, whereby a variable name that is the same as one of that variable's levels becomes removed in the differential expression results.
+  if (params_var1 %in% params_var1_levels) {
+    params_var1_tmp <- paste0(params_var1, ".")
+    colnames(pData(DccData))[which(colnames(pData(DccData)) == params_var1)] <- params_var1_tmp
+    params_var1 <- params_var1_tmp
+  }
+  
+  for (var2 in params_var2s) {
+
+    var2_levels <- unique(pData(DccData)[,var2])
+
+    if (var2 %in% var2_levels) {
+      var2_tmp <- paste0(var2, ".")
+      colnames(pData(DccData))[which(colnames(pData(DccData)) == var2)] <- var2_tmp
+
+      params_var2s[which(params_var2s == var2)] <- var2_tmp
+      expt_vars[which(expt_vars == var2)] <- var2_tmp
+      var2 <- var2_tmp
+    }
+    ### end of compensation for GeomxTools bug
+
+    pData(DccData)[,var2] <- factor(gsub(" ", "_", pData(DccData)[,var2]), levels = gsub(" ", "_", rev(params_var2s_levels[[var2]]))) # REV IS TO TRICK MIXEDMODELDE INTO EVALUATING CONTRASTS IN CORRECT ORIENTATION
+
+  }
+
+
+demoData <- DccData # to avoid editing many lines
+```
+`r length(DCCFiles)` .dcc files (samples) were found in the data folder. `r length(PKCFiles)` .pkc gene annotation files were found. `r length(SampleAnnotationFile)` sample annotation xlsx files were found. `r ifelse(length(SampleAnnotationFile) > 1, "Only one sample annotation xlsx file should be in the specified location. Analysis cannot proceed. Exiting...", "")`
+```{r check too many annotation files}
+if (length(SampleAnnotationFile) > 1) {
+  knitr::knit_exit()
+}
+```
+
+---
+
+## Chosen PKC annotation file
+
+```{r pkc file choice, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+pkcs <- annotation(demoData)
+modules <- gsub(".pkc", "", pkcs)
+knitr::kable(data.frame(PKCs = pkcs, modules = modules))
+```
+
+---
+
+## Sample overview (Sankey diagram)
+
+<!-- ### Choose annotations that might assort differently - might be useful for some datasets  -->
+```{r sankey diagram, fig.height = 6}
+
+sankey_df <- sData(demoData) %>%
+  make_long(all_of(expt_vars))
+
+p1 <- ggplot(sankey_df, aes(x = x, 
+               next_x = next_x, 
+               node = node, 
+               next_node = next_node,
+               fill = factor(node),
+               label = node)) +
+  geom_sankey(flow.alpha = 0.5, node.color = 1) +
+  geom_sankey_label(size = 3.5, color = 1, fill = "white") +
+  scale_fill_viridis_d() +
+  theme_sankey(base_size = 16) +
+  theme(legend.position = "none")
+print(p1)
+```
+
+---
+
+## QC and pre-processing {.tabset}
+
+In the first round of quality control, six aspects of the data are checked at sample level (user-selected values in parentheses):\
+1. **total number of read pairs sequenced** (`r qc_minSegmentReads`).\
+2. **percent of read pairs trimmed** (`r qc_percentTrimmed`). Since reads are normally sequenced beyond the barcode into adapter, most should be trimmed.\
+3. **percentage of read pairs that could be stitched (merged)** (`r qc_percentStitched`). After trimming, read pairs are normally the reverse complement of each other, so most reads should be able to be stitched.\
+4. **percentage of reads aligned** (`r qc_percentAligned`). Percentage of barcodes in a given sample that could be matched to known barcodes, so this should be high.\
+5. **percentage saturation** (`r qc_percentSaturation`). This is a metric positively related to the fraction of total barcodes that have been sequenced at least once, calculated as (1-(barcodes deduplicated using UMIs)/(total aligned barcodes))x100, so if 300k unique barcode instances were found compared to 1 million total barcodes in a sample, saturation of this sample would be 70%.\
+6. **minimum negative counts** (`r qc_minNegativeCount`). Minimum counts in a non-targeting probe for that non-targeting probe to be accepted.\
+
+After these checks are performed and samples removed, Grubb's test for outliers is performed on remaining samples. For a given probe, if one of the samples has <10% of counts compared to other samples, this probe in this sample is marked an outlier. If >20% of samples for this probe are marked outliers, the probe is marked a global outlier. Global-outlier probes are removed.
+
+After probe removal, valid probes are merged into genes. At this stage, non-targeting probes are summarised by their geometric mean and standard deviation for use in limit of quantification (LOQ) analysis.
+
+Gene counts in each sample are compared to the sample's LOQ, which is defined as geomean * geoSD^2 == mean + 2SD in log space; if geomean*geoSD^2 < 2, it is replaced with 2.
+
+Later, and if relevant, three further aspects of the data are controlled:\
+1. **minimum nuclei present in a segment** (`r qc_minNuclei`). Only relevant if nuclei have been stained in an experiment.\
+2. **minimum segment area** (`r qc_minArea`).\
+3. **maximum read pairs in the blank control sample** (`r qc_maxNTCCount`).\
+
+
+### Segment QC - histograms {.tabset}
+
+```{r segment qc, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+
+demoData <- shiftCountsOne(demoData, useDALogic = TRUE)
+
+QC_params <-
+    list(minSegmentReads = qc_minSegmentReads,     # Minimum number of reads (1000)
+         percentTrimmed = qc_percentTrimmed,       # Minimum % of reads trimmed (80%)
+         percentStitched = qc_percentStitched,     # Minimum % of reads stitched (80%)
+         percentAligned = qc_percentAligned,       # Minimum % of reads aligned (80%)
+         percentSaturation = qc_percentSaturation, # Minimum sequencing saturation (50%)
+         minNegativeCount = qc_minNegativeCount,   # Minimum negative control counts (10)
+         maxNTCCount = qc_maxNTCCount,             # Maximum counts observed in NTC well (1000)
+         minNuclei = qc_minNuclei,                 # Minimum # of nuclei estimated (100)
+         minArea = qc_minArea)                     # Minimum segment area (5000)
+
+demoData <-
+    setSegmentQCFlags(demoData, 
+                      qcCutoffs = QC_params)
+
+
+QCResults <- protocolData(demoData)[["QCFlags"]]
+flag_columns <- colnames(QCResults)
+
+QC_Summary <- data.frame(Pass = colSums(!QCResults[, flag_columns]),
+                         Warning = colSums(QCResults[, flag_columns]))
+
+QCResults$QCStatus <- apply(QCResults, 1L, function(x) {
+    ifelse(sum(x) == 0L, "PASS", "WARNING")
+})
+QC_Summary["TOTAL FLAGS", ] <-
+    c(sum(QCResults[, "QCStatus"] == "PASS"),
+      sum(QCResults[, "QCStatus"] == "WARNING"))
+
+QC_histogram <- function(assay_data = NULL,
+                         annotation_col = NULL,
+                         fill_by = NULL,
+                         thr = NULL, # redefine this inside as 5th pctl?
+                         scale_trans = NULL) {
+    plot_data <- data.frame(var1 <- as.numeric(if ("data.frame" %in% class(assay_data[[annotation_col]])) assay_data[[annotation_col]][,annotation_col] else assay_data[, annotation_col]),
+                            var2 <- assay_data[[fill_by]], stringsAsFactors = T)
+    colnames(plot_data) <- c(annotation_col, fill_by)
+    plt <- ggplot(plot_data, aes(x = !!sym(annotation_col), fill = !!sym(fill_by))) +
+        geom_histogram(bins = 50) +
+        geom_vline(xintercept = thr, lty = "dashed", color = "black") +
+        theme_bw() + guides(fill = "none") +
+        facet_wrap(as.formula(paste("~", fill_by)), nrow = 4) +
+        labs(x = annotation_col, y = paste0(fill_by, "s, #"), title = annotation_col)
+    if(!is.null(scale_trans)) {
+        plt <- plt +
+            scale_x_continuous(trans = scale_trans)
+    }
+    plt
+}
+
+negativeGeoMeans <- 
+    esBy(negativeControlSubset(demoData), 
+         GROUP = "Module", 
+         FUN = function(x) { 
+             assayDataApply(x, MARGIN = 2, FUN = ngeoMean, elt = "exprs") 
+         }) # an array with 1 col per pkc dataset. geometric means of exprs for the negative (non-targeting) probes
+protocolData(demoData)[["NegGeoMean"]] <- negativeGeoMeans # protocolData is of class "AnnotatedDataFrame", but seems to be accessed as a list containing vectors, lists and dataframes
+
+negCols <- paste0("NegGeoMean_", modules) # modules is the name of the pkc file
+pData(demoData)[, negCols] <- sData(demoData)[["NegGeoMean"]]
+
+for (col_by in expt_vars) {
+
+  plots_list <- list()
+  for (i in 1:length(qc_vars)) {
+    plot_col_name <- qc_vars[i]
+    plot_col_thresh <- qc_varThresh[i]
+    plots_list[[plot_col_name]] <- QC_histogram(sData(demoData), plot_col_name, col_by, plot_col_thresh)
+  }
+ 
+  for(ann in negCols) {
+
+      plots_list[[ann]] <- QC_histogram(sData(demoData), ann, col_by, 2, scale_trans = "log10")
+  }
+
+  fig_list <- plots_list
+  tab_name <- col_by
+  common_legend_pos <- ""
+  plot_df <- data.frame()
+  top_n <- 0
+  outfile_name <- paste0("QC_histograms_by_", gsub(" ", "_", tab_name), ".pdf")
+  cat(sep = "\n", knitr::knit_child(paste0(params_rmd_dir, "/ggarrange_plot_kable_child.Rmd"), quiet = T))
+}
+
+
+pData(demoData) <- pData(demoData)[, !colnames(pData(demoData)) %in% negCols]
+```
+
+
+<!-- mothball this for now -->
+```{r qc plotly plots, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+## results TRUE does not work (spews long text), must be asis. To work properly, specify fig size in child Rmd
+```
+
+
+### Segment QC - table
+
+```{r seg qc table, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+## show all NTC values, Freq = # of Segments with a given NTC count:
+## NTC col doesn't exist in this metadata
+
+kable(QC_Summary, caption = "QC Summary Table for each Segment")
+
+data_cols_pre <- dim(demoData)[2]
+
+demoData <- demoData[, QCResults$QCStatus == "PASS"]
+
+data_cols_post <- dim(demoData)[2]
+first_round_qc_statement <- paste0("In first round of QC on six measures of reads, ", (data_cols_pre - data_cols_post), " samples (i.e. segments) were removed, leaving ", data_cols_post, " segments.")
+```
+
+
+### Probe QC using Grubb's test for outliers
+
+From <https://www.itl.nist.gov/div898/handbook/eda/section3/eda35h1.htm> Grubb's test assumes data are in a normal distribution.
+Local outliers are those that are aberrant in just one sample.
+Global outliers are probes that are globally aberrant. We remove these and probes flagged as having a low probe ratio.
+
+```{r probe qc, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+nprobes_pre <- nrow(demoData)
+demoData <- setBioProbeQCFlags(demoData, 
+                               qcCutoffs = list(minProbeRatio = 0.1,
+                                                percentFailGrubbs = 20), 
+                               removeLocalOutliers = TRUE)
+
+ProbeQCResults <- fData(demoData)[["QCFlags"]] # rows are probes; columns are LowProbeRatio, GlobalGrubbsOutlier and one col per sample to say if a given probe is an outlier in that sample
+
+qc_df <- data.frame(Passed = sum(rowSums(ProbeQCResults[, -1]) == 0), # all grubbs detections, local and global, are false
+                    Global = sum(ProbeQCResults$GlobalGrubbsOutlier), # count of global grubbs == true
+                    Local = sum(rowSums(ProbeQCResults[, -2:-1]) > 0
+                                & !ProbeQCResults$GlobalGrubbsOutlier)) # not a global outlier, but one or more grubbs locals are true
+knitr::kable(qc_df)
+
+ProbeQCPassed <- 
+    subset(demoData, 
+           fData(demoData)[["QCFlags"]][,c("LowProbeRatio")] == FALSE &
+               fData(demoData)[["QCFlags"]][,c("GlobalGrubbsOutlier")] == FALSE) # only removing probes based on global Grubbs outlying and bad probe ratio - is that what was wanted? Perhaps it's very severe if we disqualify a probe based on a single-sample outlying finding.
+dim(ProbeQCPassed)
+demoData <- ProbeQCPassed 
+nprobes_non_outlier <- nrow(demoData)
+second_round_qc_statement <- paste0("By Grubb's test on probes, ", (nprobes_pre - nprobes_non_outlier), " probes were removed as global outliers, leaving ", nprobes_non_outlier, " probes.")
+
+length(unique(featureData(demoData)[["TargetName"]]))
+
+target_demoData <- aggregateCounts(demoData) # collapse to "targets", i.e. gene symbols
+##> Features  Samples 
+##>    18504      229
+third_round_qc_statement <- paste0("Valid probes merged to ", nrow(target_demoData), " genes.")
+
+cutoff <- 2 # power of geoSD to be applied
+minLOQ <- 2 # minimum, in case computed LOQs smaller than this
+
+LOQ <- data.frame(row.names = colnames(target_demoData))
+for(module in modules) {
+    vars <- paste0(c("NegGeoMean_", "NegGeoSD_"),
+                   module)
+    if(all(vars[1:2] %in% colnames(pData(target_demoData)))) {
+        LOQ[, module] <-
+            pmax(minLOQ,
+                 pData(target_demoData)[, vars[1]] * 
+                     pData(target_demoData)[, vars[2]] ^ cutoff) # geomean*geoSD^2 == mean + 2*SD in log space; if geomean*geoSD^2 < 2, replace with 2.
+    }
+}
+pData(target_demoData)$LOQ <- LOQ
+
+LOQ_Mat <- c()
+for(module in modules) {
+    ind <- fData(target_demoData)$Module == module
+    Mat_i <- t(esApply(target_demoData[ind, ], MARGIN = 1, # esApply is 'apply' for an ExpressionSet
+                       FUN = function(x) {
+                           x > LOQ[, module]
+                       }))
+    LOQ_Mat <- rbind(LOQ_Mat, Mat_i)
+}
+LOQ_Mat <- LOQ_Mat[fData(target_demoData)$TargetName, ]
+```
+
+
+### Gene detection vs metadata categories {.tabset}
+
+```{r gene detection vs metadata, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+pData(target_demoData)$GenesDetected <- 
+    colSums(LOQ_Mat, na.rm = TRUE)
+pData(target_demoData)$GeneDetectionRate <-
+    pData(target_demoData)$GenesDetected / nrow(target_demoData)
+
+pData(target_demoData)$DetectionThreshold <- 
+    cut(pData(target_demoData)$GeneDetectionRate,
+        breaks = c(0, 0.01, 0.05, 0.1, 0.15, 1), # each range defined as: lower < x <= upper, or (lower, upper]
+        labels = c("<1%", "1-5%", "5-10%", "10-15%", ">15%"))
+
+for (QC_factor in expt_vars) {
+
+  if (! QC_factor %in% colnames(pData(target_demoData))) next
+
+  p1 <- ggplot(pData(target_demoData),
+         aes(x = DetectionThreshold)) +
+      geom_bar(aes(fill = !!sym(QC_factor))) +
+      geom_text(stat = "count", aes(label = after_stat(count)), vjust = -0.5) +
+      theme_bw() +
+      scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+      labs(x = "Gene Detection Rate",
+           y = "Segments, #",
+           fill = "Segment Type")
+
+  detection_rate_table <- data.frame(
+    table(pData(target_demoData)$DetectionThreshold,
+          pData(target_demoData)[, QC_factor])) %>%
+    pivot_wider(names_from = Var2, values_from = Freq) %>%
+    dplyr::rename(`Detection Rate` := Var1)
+
+  tab_name <- QC_factor
+  pdf_name_1 <- "pdf_1.pdf"
+  table_name_1 <- "table_1.txt"
+  kable_table <- detection_rate_table
+  cat(sep = "\n", knitr::knit_child(paste0(params_rmd_dir, "/barplot_and_kable_child.Rmd"), quiet = T))
+}
+```
+
+### Overall gene detection rate (fraction of samples where each gene detected)
+
+```{r gene detection rate, fig.height=6}
+nsamples_pre <- ncol(target_demoData)
+target_demoData <-
+    target_demoData[, pData(target_demoData)$GeneDetectionRate >= qc_genesPerSampleThreshGe] # vignette suggested >10% of genes to be detected. Setting this to >10% in P427A, only 35 of 148 samples survive. Q: is the detection threshold (geomean * geosd^2) bad in some way?
+nsamples_post <- ncol(target_demoData)
+fourth_round_qc_statement <- paste0("Requiring ", qc_genesPerSampleThreshGe, " (user-specified proportion) of genes be more highly expressed than LOQ, ", (nsamples_pre - nsamples_post), " samples (i.e. segments) were removed, leaving ", nsamples_post, " segments.")
+
+LOQ_Mat <- LOQ_Mat[, colnames(target_demoData)] # a logical matrix: genes x samples
+fData(target_demoData)$DetectedSegments <- rowSums(LOQ_Mat, na.rm = TRUE) # feature data; how many segments (samples) was each gene detected in?
+fData(target_demoData)$DetectionRate <-
+    fData(target_demoData)$DetectedSegments / nrow(pData(target_demoData))
+
+goi <- sort(unique(genes_of_interest$gene)) # genes_of_interest is from the user gene lists file, which will be used for enrichment analysis.
+goi_df <- data.frame(
+    Gene = goi,
+    Number = fData(target_demoData)[goi, "DetectedSegments"],
+    DetectionRate = percent(fData(target_demoData)[goi, "DetectionRate"]))
+
+
+plot_detect <- data.frame(Freq = c(1, 5, 10, 20, 30, 50))
+plot_detect$Number <-
+    unlist(lapply(c(0.01, 0.05, 0.1, 0.2, 0.3, 0.5),
+                  function(x) {sum(fData(target_demoData)$DetectionRate >= x)}))
+plot_detect$Rate <- plot_detect$Number / nrow(fData(target_demoData))
+rownames(plot_detect) <- plot_detect$Freq
+
+p1 <- ggplot(plot_detect, aes(x = as.factor(Freq), y = Rate, fill = Rate)) +
+    geom_bar(stat = "identity") +
+    geom_text(aes(label = formatC(Number, format = "d", big.mark = ",")),
+              vjust = 1.6, color = "black", size = 4) +
+    scale_fill_gradient2(low = "orange2", mid = "lightblue",
+                         high = "dodgerblue3", midpoint = 0.65,
+                         limits = c(0,1),
+                         labels = scales::percent) +
+    theme_bw() +
+    scale_y_continuous(labels = scales::percent, limits = c(0,1),
+                       expand = expansion(mult = c(0, 0))) +
+    labs(x = "% of Segments",
+         y = "Genes Detected, % of Panel > LOQ")
+print(p1)
+
+negativeProbefData <- subset(fData(target_demoData), CodeClass == "Negative") # intentional non-targeting probes
+neg_probes <- unique(negativeProbefData$TargetName)
+nprobes_pre <- nrow(target_demoData)
+target_demoData <- 
+    target_demoData[fData(target_demoData)$DetectionRate >= qc_samplesPerGeneThreshGe |
+                        fData(target_demoData)$TargetName %in% neg_probes, ]
+dim(target_demoData)
+nprobes_post <- nrow(target_demoData)
+fifth_round_qc_statement <- paste0("Requiring ", qc_samplesPerGeneThreshGe, " (user-specified proportion) of samples show each gene more highly expressed than LOQ, ", (nprobes_pre - nprobes_post), " genes were removed, leaving ", nprobes_post, " genes.")
+
+goi <- goi[goi %in% rownames(target_demoData)] # goi is from the user gene lists file, which will be used for enrichment analysis
+
+```
+
+## {.unlisted .unnumbered}
+
+`r first_round_qc_statement`\
+`r second_round_qc_statement`\
+`r third_round_qc_statement`\
+`r fourth_round_qc_statement`\
+`r fifth_round_qc_statement`\
+
+---
+
+## Normalisation {.tabset}
+Normalisation was carried out after collapsing probes to genes, but retaining non-targeting &apos;negative&apos; probes from the counts matrix. The &apos;Boxplots by normalisation method&apos; tab shows boxplots of raw counts, counts normalised by the 75th percentile of expression counts (Q3 Norm Counts graph) and counts normalised against geometric means of non-targeting &apos;negative&apos; probes (Neg Norm Counts graph). Boxplots are shown for the first max-20 samples. Further comparisons of 75th percentile (Q3) expression and geometric mean expression of the negative probes (NegProbe) are shown in the &apos;Q3 vs NegGeoMean&apos; tab. Ultimately, 75th percentile-normalised data were log2-transformed, and these values were used for downstream analysis.
+
+### Boxplots by normalisation method
+
+```{r normd boxplots, fig.height = 6}
+target_demoData <- normalize(target_demoData ,
+                             norm_method = "quant", 
+                             desiredQuantile = .75,
+                             toElt = "q_norm")
+
+target_demoData <- normalize(target_demoData ,
+                             norm_method = "neg", 
+                             fromElt = "exprs",
+                             toElt = "neg_norm")
+
+
+
+
+n_samples_to_display <- min(c(ncol(exprs(target_demoData)), 20))
+p1 <- ggplot(as.data.frame(exprs(target_demoData))[,1:n_samples_to_display] %>% pivot_longer(all_of(1:n_samples_to_display), names_to = "name"),
+             aes(x = name, y = value)) + #, group = params_var2)) +
+      geom_boxplot(color = "#9EDAE5") +
+      scale_y_continuous(trans = "log2") +
+      theme_classic(base_size = 8) +
+      theme(legend.position = "none") +
+      labs(title = "Raw Counts") +
+      xlab("Segment") +
+      ylab("Counts, Raw")
+p2 <- ggplot(as.data.frame(assayDataElement(target_demoData[,1:n_samples_to_display], elt = "q_norm")) %>% pivot_longer(all_of(1:n_samples_to_display), names_to = "name"),
+             aes(x = name, y = value)) + #, group = params_var2)) +
+      geom_boxplot(color = "#2CA02C") +
+      scale_y_continuous(trans = "log2") +
+      theme_classic(base_size = 8) +
+      theme(legend.position = "none") +
+      labs(title = "Q3 Norm Counts") +
+      xlab("Segment") +
+      ylab("Counts, Q3 Normalised")
+p3 <- ggplot(as.data.frame(assayDataElement(target_demoData[,1:n_samples_to_display], elt = "neg_norm")) %>% pivot_longer(all_of(1:n_samples_to_display), names_to = "name"),
+             aes(x = name, y = value)) + #, group = params_var2)) +
+      geom_boxplot(color = "#FF7F0E") +
+      scale_y_continuous(trans = "log2") +
+      theme_classic(base_size = 8) +
+      theme(legend.position = "none") +
+      labs(title = "Neg Norm Counts") +
+      xlab("Segment") +
+      ylab("Counts, Neg. Normalised")
+plot_grid(p1, p2, p3, ncol = 3, labels = c("A", "B", "C"))
+
+```
+
+### Histograms {.tabset}
+
+```{r histograms, results='asis', fig.height=7, warning=FALSE, message=FALSE, echo=FALSE}
+
+for (ann_of_interest in expt_vars) { # <- "Segment" # "region"
+
+  if (! ann_of_interest %in% colnames(pData(target_demoData))) next
+
+  Stat_data <- 
+      data.frame(row.names = colnames(exprs(target_demoData)),
+                 Segment = colnames(exprs(target_demoData)),
+                 Annotation = pData(target_demoData)[, ann_of_interest],
+                 Q3 = unlist(apply(exprs(target_demoData), 2,
+                                   quantile, 0.75, na.rm = TRUE)),
+                 NegProbe = exprs(target_demoData)[neg_probes, ])
+  Stat_data_m <- melt(Stat_data, measure.vars = c("Q3", "NegProbe"),
+                      variable.name = "Statistic", value.name = "Value")
+  
+  plt1 <- ggplot(Stat_data_m,
+                 aes(x = Value, fill = Statistic)) +
+      geom_histogram(bins = 40) + theme_bw() +
+      scale_x_continuous(trans = "log2") +
+      facet_wrap(~Annotation, nrow = 1) + 
+      scale_fill_brewer(palette = 3, type = "qual") +
+      labs(x = "Counts", y = "Segments, #")
+  
+  plt2 <- ggplot(Stat_data,
+                 aes(x = NegProbe, y = Q3, color = Annotation)) +
+      geom_abline(intercept = 0, slope = 1, lty = "dashed", color = "darkgray") +
+      geom_point() + guides(color = "none") + theme_bw() +
+      scale_x_continuous(trans = "log2") + 
+      scale_y_continuous(trans = "log2") +
+      theme(aspect.ratio = 1) +
+      labs(x = "Negative Probe GeoMean, Counts", y = "Q3 Value, Counts")
+  
+  plt3 <- ggplot(Stat_data,
+                 aes(x = NegProbe, y = Q3 / NegProbe, color = Annotation)) +
+      geom_hline(yintercept = 1, lty = "dashed", color = "darkgray") +
+      geom_point() + theme_bw() +
+      scale_x_continuous(trans = "log2") + 
+      scale_y_continuous(trans = "log2") +
+      theme(aspect.ratio = 1) +
+      labs(x = "Negative Probe GeoMean, Counts", y = "Q3/NegProbe Value, Counts")
+  
+  btm_row <- plot_grid(plt2, plt3, nrow = 1, labels = c("B", ""),
+                       rel_widths = c(0.43,0.57))
+  tab_name <- ann_of_interest
+  supp_file_text <- ""
+  cat(sep = "\n", knitr::knit_child(paste0(params_rmd_dir, "/plotgrid1_child.Rmd"), quiet = T))
+}
+```
+
+## {.unlisted .unnumbered}
+
+
+## Unsupervised clustering {.tabset}
+
+### UMAP {.tabset}
+
+```{r umap plot, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+
+
+custom_umap <- umap::umap.defaults
+custom_umap$random_state <- 42
+
+umap_out <-
+    umap(t(log2(assayDataElement(target_demoData , elt = "q_norm"))),  
+         config = custom_umap)
+pData(target_demoData)[, c("UMAP1", "UMAP2")] <- umap_out$layout[, c(1,2)]
+
+for (ann_of_interest in expt_vars) {
+
+  if (! ann_of_interest %in% colnames(pData(target_demoData))) next
+
+  p <- ggplot(pData(target_demoData),
+         aes(x = UMAP1, y = UMAP2,
+             color = factor(!!sym(ann_of_interest)))) +
+      geom_point(size = 3) +
+      theme_bw()
+  tab_name <- ann_of_interest #print(p1)
+  cat(sep = "\n", knitr::knit_child(paste0(params_rmd_dir, "/plot_one_ggplot_child.Rmd"), quiet = T))
+}
+
+```
+
+### tSNE {.tabset}
+
+```{r tsne plot, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+set.seed(42) # set the seed for tSNE as well
+tsne_out <-
+    Rtsne(t(log2(assayDataElement(target_demoData , elt = "q_norm"))),
+          perplexity = ncol(target_demoData)*.15)
+pData(target_demoData)[, c("tSNE1", "tSNE2")] <- tsne_out$Y[, c(1,2)]
+
+for (ann_of_interest in expt_vars) {
+
+  if (! ann_of_interest %in% colnames(pData(target_demoData))) next
+
+  p <- ggplot(pData(target_demoData),
+         aes(x = tSNE1, y = tSNE2,
+             color = factor(!!sym(ann_of_interest)))) +
+      geom_point(size = 3) +
+      theme_bw()
+  tab_name <- ann_of_interest
+  cat(sep = "\n", knitr::knit_child(paste0(params_rmd_dir, "/plot_one_ggplot_child.Rmd"), quiet = T))
+}
+
+```
+
+### High-CV genes heatmap
+
+```{r high cv genes heatmap, fig.width=10, fig.height=10, results=TRUE, warning=FALSE, message=FALSE, echo=FALSE}
+
+assayDataElement(object = target_demoData, elt = "log_q") <- log2(assayDataElement(object = target_demoData, elt = "q_norm"))
+
+calc_CV <- function(x) {sd(x) / mean(x)}
+CV_dat <- assayDataApply(target_demoData,
+                         elt = "log_q", MARGIN = 1, calc_CV)
+cat("\nTop 20 high-CV genes\n")
+sort(CV_dat, decreasing = TRUE)[1:20]
+
+GOI <- names(CV_dat)[CV_dat > quantile(CV_dat, 0.8)]
+p1 <- as.ggplot(pheatmap(assayDataElement(target_demoData[GOI, ], elt = "log_q"),
+         scale = "row", 
+         show_rownames = FALSE, show_colnames = FALSE,
+         border_color = NA,
+         clustering_method = "average",
+         clustering_distance_rows = "correlation",
+         clustering_distance_cols = "correlation",
+         breaks = seq(-3, 3, 0.05),
+         color = colorRampPalette(c("purple3", "black", "yellow2"))(120),
+         annotation_col = 
+             pData(target_demoData)[, c(params_var1, params_var2s), drop = F], # c("Segment", "Area")],
+         main = "Genes, top 20% CV, q-normd, log2, row-scaled")) # need at least 2 annotations [, c("class", "segment", "region")])
+
+```
+
+<!-- ## Differential expression analysis -->
+
+```{r dream helpers child, child = paste0(params_rmd_dir,'/dream_helpers.Rmd')}
+```
+<!-- ############################################# BEGINNING OF INSERTION ############################################ -->
+
+```{r DE analysis variancePartition, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+save.image(paste0(params_out_dir, "/pre_de.rda"))
+
+results <- data.frame()
+xlsx_tt <- list()
+hmaps <- list()
+
+if (params_de_engine == "dream") {
+
+
+  var2_specs <- unlist(strsplit(params_var2s_tmp, ";", fixed = TRUE))
+  var2_specs <- trimws(var2_specs)
+  var2_specs <- var2_specs[nzchar(var2_specs)]
+  if (length(var2_specs) != 1) {
+    stop("For dream mode, please supply exactly one var2 in params_var2s.")
+  }
+
+  var2_info <- parse_factor_spec(var2_specs[1])
+  params_var2 <- var2_info$name
+  params_var2_levels <- var2_info$levels
+
+  pData(target_demoData)[[params_var1]] <- factor(
+    gsub(" ", "_", as.character(pData(target_demoData)[[params_var1]]), fixed = TRUE),
+    levels = params_var1_levels
+  )
+
+  pData(target_demoData)[[params_var2]] <- factor(
+    gsub(" ", "_", as.character(pData(target_demoData)[[params_var2]]), fixed = TRUE),
+    levels = params_var2_levels
+  )
+
+  combi_sep <- params_combi_sep
+  combi_varname <- paste0(params_var1, combi_sep, params_var2)
+
+  pData(target_demoData)[[combi_varname]] <- interaction(
+    pData(target_demoData)[[params_var1]],
+    pData(target_demoData)[[params_var2]],
+    sep = combi_sep,
+    drop = TRUE
+  )
+
+  combi_levels <- make_combi_levels(params_var1_levels, params_var2_levels, sep = combi_sep)
+
+  pData(target_demoData)[[combi_varname]] <- factor(
+    as.character(pData(target_demoData)[[combi_varname]]),
+    levels = combi_levels
+  )
+
+  if (nzchar(params_random_var)) {
+    rand_txt <- gsub(" ", "", params_random_var, fixed = TRUE)
+    rand_vars <- unique(unlist(strsplit(rand_txt, "/", fixed = TRUE)))
+    for (rv in rand_vars) {
+      if (rv %in% colnames(pData(target_demoData))) {
+        pData(target_demoData)[[rv]] <- factor(pData(target_demoData)[[rv]])
+      }
+    }
+  } else {
+    rand_vars <- character(0)
+  }
+
+  dream_formula_txt <- "~ 0 + COMBI"
+  dream_formula_txt <- if (gsub(" ", "", params_random_var) == "") dream_formula_txt else paste0(dream_formula_txt, " + (1 | ", params_random_var, ")")
+  dream_formula_txt <- gsub("COMBI", combi_varname, dream_formula_txt, fixed = TRUE)
+  main_formula <- as.formula(dream_formula_txt)
+  main_formula_fixed <- strip_random_terms(main_formula)
+
+  if (nzchar(params_contrast_text)) {
+    contrast_vec <- parse_contrast_text(
+      gsub("|", "\n", params_contrast_text, fixed = T), # helper function expects newlines instead of pipes
+      var1_levels = params_var1_levels,
+      var2_levels = params_var2_levels,
+      sep = combi_sep
+    )
+  } else {
+    contrast_vec <- make_auto_contrasts(
+      var1_levels = params_var1_levels,
+      var2_levels = params_var2_levels,
+      sep = combi_sep
+    )
+  }
+
+  if (length(contrast_vec) == 0) {
+    stop("No contrasts created.")
+  }
+
+  X <- model.matrix(main_formula_fixed, data = pData(target_demoData))
+  colnames(X) <- sub(paste0("^", combi_varname), "", colnames(X))
+
+  L <- limma::makeContrasts(
+    contrasts = unname(contrast_vec),
+    levels = colnames(X)
+  )
+  colnames(L) <- names(contrast_vec)
+  rownames(L) <- paste0(combi_varname, rownames(L))
+
+  count_matrix <- assayDataElement(target_demoData, elt = "exprs")
+  sample_metadata <- sData(target_demoData) # should be sData instead of pData (phenoData) to accommodate Roi, which is specified in protocolData
+  gene_metadata <- fData(target_demoData)
+
+  dge <- DGEList(
+    counts = count_matrix,
+    genes = gene_metadata,
+    samples = sample_metadata
+  )
+
+  keep <- filterByExpr(dge, group = sample_metadata[[combi_varname]])
+  dge <- dge[keep, , keep.lib.sizes = FALSE]
+  if (nrow(dge) < 2) stop("can't proceed with less than 2 genes")
+  dge <- calcNormFactors(dge)
+
+  if (packageVersion("lme4") > "1.1.38") {
+    warning("A stack-specific issue has previously been seen with newer lme4 versions in some dream workflows.")
+  }
+
+  vobjDream <- voomWithDreamWeights(
+    dge,
+    main_formula,
+    sample_metadata,
+    plot = TRUE
+  )
+
+  fit <- dream(
+    exprObj = vobjDream,
+    formula = main_formula,
+    data = sample_metadata,
+    L = L,
+    ddf = params_dream_ddf,
+    REML = params_dream_REML,
+    useWeights = params_dream_useWeights
+  )
+
+  fit <- eBayes(fit, robust = TRUE)
+
+  Bg <- fit$coefficients[, colnames(fit$design), drop = FALSE]
+  mat_adj <- Bg %*% t(fit$design) + residuals(fit)
+
+  for (cn in colnames(L)) {
+
+    tt <- topTable(fit, coef = cn, number = Inf, sort.by = "P")
+    tt <- data.frame(gene_metadata[rownames(tt), , drop = FALSE], tt, stringsAsFactors = FALSE)
+
+    this_contrast <- fit$contrasts[, cn]
+    pos_levels <- names(this_contrast)[this_contrast > 0]
+    neg_levels <- names(this_contrast)[this_contrast < 0]
+
+    samples_pos <- rownames(fit$design)[rowSums(fit$design[, pos_levels, drop = FALSE]) > 0]
+    samples_neg <- rownames(fit$design)[rowSums(fit$design[, neg_levels, drop = FALSE]) > 0]
+
+    tt$ref_mean <- apply(mat_adj[rownames(tt), samples_neg, drop = FALSE], 1, mean, na.rm = TRUE)
+    tt$other_mean <- apply(mat_adj[rownames(tt), samples_pos, drop = FALSE], 1, mean, na.rm = TRUE)
+
+    meanexp_qnorm <- rowMeans(
+      assayDataElement(target_demoData[rownames(tt), unique(c(samples_neg, samples_pos))], elt = "q_norm"),
+      na.rm = TRUE
+    )
+
+    meta_info <- make_result_row_metadata(
+      contrast_name = cn,
+      var1_name = params_var1,
+      var2_name = params_var2,
+      var1_levels = params_var1_levels,
+      var2_levels = params_var2_levels
+    )
+
+    tt$Factor2 <- meta_info$Factor2
+    tt$Subset <- meta_info$Subset
+    tt$Main_Factor <- meta_info$Main_Factor
+    tt$Contrast <- meta_info$Contrast
+    tt$Gene <- if ("TargetName" %in% colnames(tt)) tt$TargetName else rownames(tt)
+    tt$MeanExp <- as.numeric(meanexp_qnorm)
+    tt$Estimate <- tt$logFC
+    tt$`Pr(>|t|)` <- tt$P.Value
+    tt$FDR <- tt$adj.P.Val
+    tt$Sign_logP <- -log10(tt$P.Value) * sign(tt$logFC)
+
+    results_one <- tt[, c(
+      "Factor2", "Subset", "Main_Factor", "Contrast", "Gene", "MeanExp",
+      "Estimate", "Pr(>|t|)", "FDR", "Sign_logP",
+      intersect(c("CodeClass", "TargetName", "logFC", "AveExpr", "t", "B", "ref_mean", "other_mean"), colnames(tt))
+    )]
+
+    results <- rbind(results, results_one)
+
+    sheet_nm <- if (meta_info$Factor2 == "N-A") paste0(gsub(" ", "", meta_info$Contrast), "_TT") else
+      paste0(meta_info$Factor2, ":", meta_info$Subset, ",", gsub(" ", "", meta_info$Contrast), "_TT")
+    sheet_nm <- gsub("[:/\\\\?\\*\\[\\]]", "_", sheet_nm)
+    sheet_nm <- gsub(",", "", sheet_nm, fixed = T)
+    sheet_nm <- gsub("Custom", "", sheet_nm, fixed = T)
+    sheet_nm <- substr(sheet_nm, 1, 31)
+    xlsx_tt[[sheet_nm]] <- results_one
+
+    tt_hm <- tt
+    if ("CodeClass" %in% colnames(tt_hm)) {
+      tt_hm <- tt_hm[!tt_hm$CodeClass %in% c("Negative", "Positive"), , drop = FALSE]
+    }
+
+    top_n <- min(params_heatmap_top_n, nrow(tt_hm))
+    if (top_n >= 2) {
+      hm_genes <- rownames(tt_hm)[seq_len(top_n)]
+
+      ann_df <- fit$data[
+        unique(c(samples_pos, samples_neg)),,
+        drop = FALSE
+      ]
+
+      brewer_colours <- c(brewer_pal(palette = "Set1")(9), brewer_pal(palette = "Set2")(8), brewer_pal(palette = "Set3")(12),
+                          brewer_pal(palette = "Paired")(12), brewer_pal(palette = "Dark2")(8), brewer_pal(palette = "Accent")(8))
+      brewer_colours <- c(brewer_colours, brewer_colours, brewer_colours) # more colours than we will ever need
+      ann_colours <- list()
+      tot_colours <- 0
+      for (i in 1:ncol(ann_df)) {
+        start_idx <- tot_colours + 1
+        end_idx <- tot_colours + length(unique(ann_df[,i]))
+        these_colours <- brewer_colours[start_idx:end_idx]
+        names(these_colours) <- unique(ann_df[,i])
+        ann_colours[[colnames(ann_df)[i]]] <- these_colours
+        tot_colours <- end_idx
+      }
+
+      hmaps[[cn]] <- ggplotify::as.ggplot(
+        pheatmap(
+          mat_adj[hm_genes, unique(c(samples_pos, samples_neg)), drop = FALSE],
+          annotation_col = ann_df,
+          annotation_colors = ann_colours,
+          scale = "row",
+          show_colnames = FALSE,
+          show_rownames = TRUE, #FALSE,
+          cluster_rows = TRUE,
+          cluster_cols = TRUE,
+          main = paste0("top-", top_n, " genes: ", cn),
+          silent = TRUE
+        )
+      )
+    }
+  }
+
+  names(xlsx_tt) <- gsub(":", "", names(xlsx_tt), fixed = T) # remove non-permissible characters from sheet names
+  write.xlsx(xlsx_tt, file = paste0(params_out_dir, "/de_tables.xlsx"))
+
+  pdf(paste0(params_out_dir, "/de_heats.pdf"), height = 10, width = 10)
+  for (nm in names(hmaps)) print(hmaps[[nm]])
+  dev.off()
+}
+
+## create a wrap variable
+##results[,"Subset_Contrast"] <- paste0(results$Subset, ": ", results$Contrast)
+##results[,"Subset_Contrast"] <- paste0(results$Subset, " enrichment\n", gsub("-", " <- log2(FC) -> ", results$Contrast))
+
+```
+
+<!-- ############################################# END OF INSERTION ############################################ -->
+
+```{r DE analysis GeomxTools and downstream, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+save.image(paste0(params_out_dir, "/pre_de.rda"))
+
+
+if (params_de_engine == "mixedModelDE") {
+
+for (var2 in params_var2s) {
+  if (var2 == params_random_var) next
+  var2f <- gsub(" ", "_", var2)
+  pData(target_demoData)[, var2f] <-
+      pData(target_demoData)[, var2] # already converted to a factor
+  
+  params_random_var2 <- gsub(" ", "_", params_random_var)
+  if (params_random_var != "") {
+    pData(target_demoData)[, params_random_var2] <-
+      factor(pData(target_demoData)[[params_random_var]])
+  }
+  
+  
+  #############target_demoData1 <- target_demoData[1:1000,] # in vignette dataset (2 status), 1000 genes: nCores 1, multiCore T, 43+45s elapsed; nCores 2, multiCore T, 36+37s elapsed; nCores 2, multiCore F, 48+48 elapsed
+  model_formula <- paste0("~ 0 + ", var2f, ifelse(params_random_var == "", "", paste0(" + (1 | ", params_random_var2, ")" ))) # simplest assumption: random_var levels contribute simple offset, consistent with vignette
+  model_formula <- paste0("~ 0 + ", var2f)
+  if (params_random_var == "") {
+  } else {
+    model_formula <- paste0(model_formula, " + (1 | ", params_random_var2, ")" )
+  }
+
+  sink(stderr()); print(c("var2 levels installed before adding contrast", levels(pData(target_demoData)[, var2]))); sink();
+
+  for(var1_level in params_var1_levels) { # var1_level == "" if params_var1 == ""
+      ind <- if (params_var1 != "") pData(target_demoData)[, params_var1] == var1_level else rep(TRUE, ncol(target_demoData)) # $Class == var1_level
+      design_table <- as.integer(table(pData(target_demoData)[ind, c(params_var1, var2f)]))
+      sink(stderr()); print("dim(target_demoData)"); print(dim(target_demoData)); sink();
+
+      if (length(which(design_table > 0)) < 2) {
+
+        next
+      }
+
+      de_rda_file <- paste0(params_out_dir, "/de_", var2f, "_", var1_level, ".rda")
+      
+
+      closeAllConnections(); gc() # prevent errors when running interactively
+      mixedOutmc <-
+          mixedModelDE(target_demoData[, ind],
+                       elt = "log_q",
+                       modelFormula = as.formula(model_formula),  #~ testRegion + (1 + testRegion | slide),
+                       groupVar = var2f,
+                       nCores = params_threads, # parallel::detectCores(), but this uses all(?) cores on a node, not just those allocated to the user
+                       multiCore = TRUE) # FALSE: run in cluster mode (set of processes communicating by sockets)  TRUE: use multiCore mode
+
+  
+      r_test <- do.call(rbind, mixedOutmc["lsmeans", ])
+      save(mixedOutmc, r_test, file = paste0(params_out_dir, "/tmp_mixedOutmc.rda"))
+      tests <- rownames(r_test)
+      r_test <- as.data.frame(r_test)
+      r_test$Contrast <- tests
+  
+      r_test$Gene <-
+          unlist(lapply(colnames(mixedOutmc),
+                        rep, nrow(mixedOutmc["lsmeans", ][[1]])))
+      r_test$Factor2 <- params_var1
+      r_test$Subset <- var1_level
+      r_test$FDR <- p.adjust(r_test$`Pr(>|t|)`, method = "fdr")
+      r_test$Main_Factor <- var2
+      r_test$MeanExp <- as.numeric(rowMeans(assayDataElement(target_demoData[, ind],
+                                     elt = "q_norm"))) # mean of normalised values, not log-trasformed
+      r_test <- r_test[, c("Factor2", "Subset", "Main_Factor", "Contrast", "Gene", "MeanExp", "Estimate",
+                           "Pr(>|t|)", "FDR")]
+      r_test$Sign_logP <- -log10(r_test[,"Pr(>|t|)"])*sign(r_test$Estimate)
+      save(r_test, file = de_rda_file)
+      results <- rbind(results, r_test)
+      all_contrasts_in_table <- unique(r_test$Contrast)
+      for (each_contrast in all_contrasts_in_table) {
+        tt_sheet_name <- paste0(params_var1, ":", var1_level, "," , gsub(" ", "", each_contrast), "_gene_table") # these names not compatible with excel, but used here for outputs
+        xlsx_tt[[tt_sheet_name]] <- r_test[which(r_test$Contrast == each_contrast),]
+      }
+  }
+
+
+  if (params_var1 != "") {
+    params_var1f <- gsub(" ", "_", params_var1)
+    pData(target_demoData)[, params_var1f] <-
+        factor(pData(target_demoData)[, params_var1])
+
+    model_formula <- paste0("~ 0 + ", params_var1f, ifelse(params_random_var == "", "", paste0(" + (1 | ", params_random_var2, ")" ))) # simplest assumption: random_var levels contribute simple offset, consistent with vignette
+
+    for(var2_level in unique(as.character(pData(target_demoData)[, var2f]))) { #c("glomerulus", "tubule")) {
+        ind <- pData(target_demoData)[, var2f] == var2_level
+        design_table <- as.integer(table(pData(target_demoData)[ind, c(params_var1f, var2f)]))
+
+        if (length(which(design_table > 0)) < 2) {
+
+          next
+        }
+
+        de_rda_file <- paste0(params_out_dir, "/de_", params_var1f, "_", var2_level, ".rda")
+  
+        closeAllConnections(); gc() # prevent errors when running interactively
+        mixedOutmc <-
+            mixedModelDE(target_demoData[, ind],
+                         elt = "log_q",
+                         modelFormula = as.formula(model_formula), #~ testClass + (1 | slide), # not sure why this wasn't "~ testClass + (1 + testClass | slide)"
+                         groupVar = params_var1f, # "testClass",
+                         nCores = params_threads, #parallel::detectCores(),
+                         multiCore = TRUE)
+    
+        r_test <- do.call(rbind, mixedOutmc["lsmeans", ])
+        tests <- rownames(r_test)
+        r_test <- as.data.frame(r_test)
+        r_test$Contrast <- tests
+
+        r_test$Gene <-
+            unlist(lapply(colnames(mixedOutmc),
+                          rep, nrow(mixedOutmc["lsmeans", ][[1]])))
+        r_test$Factor2 <- var2f
+        r_test$Subset <- var2_level
+        r_test$FDR <- p.adjust(r_test$`Pr(>|t|)`, method = "fdr")
+        r_test$Main_Factor <- params_var1
+        r_test$MeanExp <- as.numeric(rowMeans(assayDataElement(target_demoData[, ind],
+                                       elt = "q_norm"))) # mean of normalised values, not log-trasformed
+        r_test <- r_test[, c("Factor2", "Subset", "Main_Factor", "Contrast", "Gene", "MeanExp", "Estimate",
+                             "Pr(>|t|)", "FDR")]
+        r_test$Sign_logP <- -log10(r_test[,"Pr(>|t|)"])*sign(r_test$Estimate)
+
+        all_contrasts_in_table <- unique(r_test$Contrast)
+        for (each_contrast in all_contrasts_in_table) {
+          tt_sheet_name <- paste0(var2f, ":", var2_level, "," , gsub(" ", "", each_contrast), "_gene_table")
+          xlsx_tt[[tt_sheet_name]] <- r_test[which(r_test$Contrast == each_contrast),]
+        }
+        save(r_test, file = de_rda_file)
+        results <- rbind(results, r_test)
+    }
+  }
+}
+} # end of if de_engine == "mixedModelDE"
+
+results[,"Subset_Contrast"] <- apply(results[,c("Subset", "Contrast")], MARGIN = 1, FUN = function(x) { varlevels <- unlist(strsplit(x[2], " - ")); return(paste0(x[1], " enrichment\n", varlevels[2], " <- log2(FC) -> ", varlevels[1]))})
+results[,"Subset_Contrast2"] <- paste0(results$Subset, " enrichment\nupper:", gsub(" - ", " lower:", results$Contrast))
+results$Factor2_Subset <- paste0(results$Factor2, ":", results$Subset)
+nrow_volcano <- ceiling(length(unique(results$Subset))/2 - 1) # 2 plots per row
+
+```
+
+
+
+<!-- ##################################### NOTE: CHOOSE DE DESCRIPTION DEPENDING ON WHICH TYPE WAS DONE ###################################### -->
+
+
+```{r create DE desc, include=FALSE, warning=FALSE, message=FALSE, echo=FALSE}
+de_desc <- if (params_de_engine == "dream") 
+    paste0("Differential expression analysis was carried out using linear mixed-effects models fitted with the _dream_ function ",
+           "from the _variancePartition_ package in R. Contrasts were evaluated on a combined factor representing the interaction ",
+           "of `var1` and `var2`, allowing either (i) automatic pairwise comparisons of `var2` within each level of `var1` and of `var1` ",
+           "within each level of `var2`, or (ii) a user-supplied set of named or shorthand contrasts.") else
+    paste0("Differential expression analysis was carried out using linear mixed-effects models using the _GeomxTools_ package ",
+           "in R. Differential expression was considered significant for absolute log2 fold change > ", params_lfc_thresh,
+           " and FDR < ", params_fdr_thresh, ". The main factor in this study, ", params_var1, ", was compared to each of the ",
+           "secondary factors (", gsub(",", ", ", params_var2s), ") and vice versa. This resulted in a large number of comparisons ",
+           "and a large number of evaluations of gene differential expression within those comparisons. By ranking all genes in all ",
+           "comparisons, a set of overall most-significantly differentially expressed genes was identified, and these are plotted in the Heatmap tab.")
+
+```
+## Differential expression analysis {.tabset}
+`r de_desc`
+
+
+<!-- ### Volcano and M-A plots {.tabset} -->
+
+```{r volcano and ma plots, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+
+
+results$Color <- paste0("NS or FC <= ", params_lfc_thresh)
+results$Color[results$`Pr(>|t|)` < 0.05 & abs(results$Estimate) > params_lfc_thresh] <- "P < 0.05"
+results$Color[results$FDR < 0.05 & abs(results$Estimate) > params_lfc_thresh] <- "FDR < 0.05"
+results$Color[results$FDR < 0.001 & abs(results$Estimate) > params_lfc_thresh] <- "FDR < 0.001"
+dotplot_colours <- c(setNames("gray", paste0("NS or FC <= ", params_lfc_thresh)),
+                     `P < 0.05` = "orange2",
+                     `FDR < 0.05` = "lightblue",
+                     `FDR < 0.001` = "dodgerblue"
+                     )
+results$Color <- factor(results$Color,
+                        levels = names(dotplot_colours))
+
+results$invert_P <- (-log10(results$`Pr(>|t|)`)) * sign(results$Estimate)
+top_g_overall <- c()
+fig_list <- list()
+comparison_name <- paste0(results$Factor2,":",results$Subset,",",results$Contrast)
+results_here <- results
+for (cn in unique(comparison_name)) {
+  ind <- comparison_name == cn
+  if (length(which(ind)) < 10) next
+  top_g <- c(results_here[ind, 'Gene'][
+                 order(results_here[ind, 'invert_P'], decreasing = TRUE)[1:15]],
+             results_here[ind, 'Gene'][
+                 order(results_here[ind, 'invert_P'], decreasing = FALSE)[1:15]])
+  top_g_overall <- c(top_g_overall, top_g)
+
+  if (params_user_gene_lists_file == "") {
+    goi <- top_g
+  }
+
+  expt_desc <- cn
+  fig_list[[expt_desc]] <- list()
+
+  plot_df <- subset(results_here[ind,], !Gene %in% neg_probes)
+
+  plot_df <- plot_df[order(plot_df$`Pr(>|t|)`, decreasing = F), ] # most sig genes at top of table
+  top_results_tmp <- subset(plot_df, Gene %in% goi) %>% dplyr::mutate(Main_Factor_Contrast = paste0(Main_Factor, ":", Contrast)) %>%
+    dplyr::select(-Main_Factor, -Contrast, -Subset_Contrast, -Subset_Contrast2, -Sign_logP, -Factor2, -Subset, -Color, -invert_P) %>% relocate(Main_Factor_Contrast, Factor2_Subset) %>% arrange(FDR)
+  fig_list[[expt_desc]][["top_n_genes"]] <- knitr::kable(top_results_tmp[1:params_volcano_label_top_n,], format = "html", booktabs = T, digits = 3, caption = "Top DE results overall", align = "lc", row.names = FALSE)
+
+  if (nrow(genes_of_interest) > 0) {
+    goi_table <- genes_of_interest %>% dplyr::inner_join(top_results_tmp, by = join_by(gene == Gene)) %>% relocate(Main_Factor_Contrast, Factor2_Subset) %>% arrange(FDR)
+    fig_list[[expt_desc]][["goi50"]] <- knitr::kable(goi_table[1:min(c(50, nrow(goi_table))),], format = "html", booktabs = T, digits = 3, caption = "Top 50 DE results for Genes of Interest", align = "lc", row.names = FALSE)
+  }
+
+
+  plot_df <- plot_df[order(plot_df$`Pr(>|t|)`, decreasing = T), ] # plot most sig genes last
+  top_g2 <- subset(plot_df, Gene %in% top_g & FDR < 0.001 & abs(Estimate) > params_lfc_thresh)$Gene
+  top_g3 <- top_results_tmp[1:params_volcano_label_top_n,"Gene"]
+
+  fig_list[[expt_desc]][["volcano"]] <- ggplot(plot_df,
+         aes(x = Estimate, y = -log10(`Pr(>|t|)`),
+             color = Color, label = Gene)) +
+      geom_vline(xintercept = c(params_lfc_thresh, -params_lfc_thresh), lty = "dashed") +
+      geom_hline(yintercept = -log10(0.05), lty = "dashed") +
+      geom_point() +
+      labs(x = "log2(FC)", # paste0("Enriched in ", x_axis_levels[2], " <- log2(FC) -> Enriched in ", x_axis_levels[1]),
+           y = "Significance, -log10(P)",
+           color = "Significance") +
+      scale_color_manual(values = rev(dotplot_colours),
+                         guide = guide_legend(override.aes = list(size = 4))) +
+      scale_y_continuous(expand = expansion(mult = c(0,0.05))) +
+      ggrepel::geom_text_repel(data = subset(plot_df, Gene %in% top_g3),
+                      size = 4, point.padding = 0.15, color = "black",
+                      min.segment.length = .1, box.padding = .2, #lwd = 2,
+                      max.overlaps = Inf, force = 1, force_pull = 0.8) + # max.overlaps = 50
+      theme_bw(base_size = 16) +
+      theme(legend.position = "bottom") +
+      facet_wrap(~Subset_Contrast, scales = "free_y")
+
+  fig_list[[expt_desc]][["MA"]] <- ggplot(plot_df,
+         aes(x = MeanExp, y = Estimate,
+             color = Color, label = Gene)) +
+      geom_hline(yintercept = c(params_lfc_thresh, -params_lfc_thresh), lty = "dashed") +
+      scale_x_continuous(trans = "log2") +
+      geom_point(alpha = 0.5) +
+      labs(y = "log2(FC)", # Enriched in Glomeruli <- log2(FC) -> Enriched in Tubules",
+           x = "Mean Expression",
+           color = "Significance") +
+      scale_color_manual(values = rev(dotplot_colours)) +
+      ggrepel::geom_text_repel(data = subset(plot_df, Gene %in% top_g3),
+                      size = 4, point.padding = 0.15, color = "black",
+                      min.segment.length = .1, box.padding = .2) + #, lwd = 2) +
+      theme_bw(base_size = 16) +
+      theme(legend.position = "bottom") +
+      facet_wrap(~Subset_Contrast2, scales = "free_y") # ncol = 2) #, ncol = 1)
+
+  common_legend_pos <- "bottom"
+  outgraph_name <- paste0(params_out_dir, "/result_", gsub(" ", "", gsub(":", "", gsub(",", "_", expt_desc))), ".pdf")
+  outtable_name <- gsub(".pdf$", ".txt", outgraph_name)
+
+  top_results_tmp <- plot_df[order(plot_df[,"Pr(>|t|)"]), c("Main_Factor", "Contrast", "Factor2_Subset", "Gene", "MeanExp", "Estimate", "Pr(>|t|)", "FDR")]
+  cat(sep = "\n", knitr::knit_child(paste0(params_rmd_dir, "/ggarrange_multiplots_kable_child.Rmd"), quiet = T))
+  pdf(outgraph_name, height = 5, width = 10); print(p); tmp <- dev.off()
+  common_legend_pos <- ""
+
+}
+
+
+```
+
+### Heatmap of most-significant genes
+
+```{r heatmap of sig genes, fig.width = 10, fig.height = 11.5}
+save.image(paste0(params_out_dir, "/tmp.rda"))
+GOI <- unique(subset(results, `FDR` < 0.001)$Gene)
+if (length(GOI) < 10) {
+  GOI <- results$Gene[rank(results$FDR) <= 100]
+}
+
+pheatmap(log2(assayDataElement(target_demoData[GOI, ], elt = "q_norm")),
+         scale = "row",
+         show_rownames = FALSE, show_colnames = FALSE,
+         border_color = NA,
+         clustering_method = "average",
+         clustering_distance_rows = "correlation",
+         clustering_distance_cols = "correlation",
+         cutree_cols = 2, cutree_rows = 2,
+         breaks = seq(-3, 3, 0.05),
+         color = colorRampPalette(c("purple3", "black", "yellow2"))(120),
+         annotation_col = sData(target_demoData)[, expt_vars, drop = F], # expt_vars
+         main = "Genes, FDR<0.001 or min, q-normd, log2, row-scaled")
+```
+
+<!-- ## Enrichment analysis - child doc provides this header -->
+
+<!-- prepare variables needed by the child doc -->
+```{r prepare enr vars}
+symbol_col <- "Gene"
+ranking_col <- "Sign_logP"
+lfc_col <- "Estimate" # the log2 fold change column in these analyses
+p_col <- "Pr(>|t|)"
+padj_col <- "FDR"
+msig_org <- params_msig_org
+msig_cats0 <- unlist(strsplit(params_msig_cats, ","))
+kegg_org <- params_kegg_org
+org_db <- params_org_db
+ncbi_key <- params_ncbi_key #Args[9] # ENTREZID
+min_ovlp <- 3
+lfc_thresh <- params_lfc_thresh
+fdr_thresh <- params_fdr_thresh
+max_plot_cats <- 50
+enr_pdf <- paste0(params_out_dir, "/enr_result.pdf" ) #Args[13] # ### PASTE ADDED BECAUSE RENDER SEEMS CONFUSED WHICH DIR TO PUT THINGS IN
+proj_dir <- params_out_dir
+
+plot_hills <- FALSE # want GSEA hill plots?
+
+```
+
+```{r enrichment child, child = if (params_do_enrichment == "false") NULL else paste0(params_rmd_dir,'/../../enrichment_pipeline/scripts/enrichment_child.Rmd')}
+```
+
+<!--### Top 50 most-significant genes -->
+
+```{r most sig table, fig.width = 10, fig.height = 11.5, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+
+
+```
+
+<!-- ## Analysis of Genes of Interest {.tabset} -->
+
+<!-- ### Table -->
+
+```{r gene of interest table, fig.width = 10, fig.height = 11.5, results='asis', warning=FALSE, message=FALSE, echo=FALSE, eval=FALSE}
+goi_results_tmp <- subset(results, Gene %in% goi) %>% dplyr::mutate(Main_Factor_Contrast = paste0(Main_Factor, ":", Contrast)) %>% dplyr::select(-Main_Factor, -Contrast, -Subset_Contrast, -Subset_Contrast2, -Sign_logP, -Factor2, -Subset)
+goi_table <- genes_of_interest %>% dplyr::inner_join(goi_results_tmp, by = join_by(gene == Gene)) %>% relocate(Main_Factor_Contrast, Factor2_Subset) %>% arrange(FDR)
+knitr::kable(goi_table[1:100,], format = "simple", 
+      digits = 3,
+      caption = "DE results for Genes of Interest",
+      align = "lc", row.names = FALSE)
+
+```
+
+<!-- ### Individual gene plots -->
+```{r individual-gene-plots, eval=FALSE}
+```
+
+## Libraries
+
+```{r session info and exit, results = TRUE}
+sessionInfo()
+```
+

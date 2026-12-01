@@ -1,0 +1,185 @@
+<!--
+Helper functions used by the GeoMx DCC dream workflow. This child defines
+functions only and deliberately produces no report output.
+-->
+
+```{r define-dream-helpers, include=FALSE, warning=FALSE, message=FALSE}
+parse_factor_spec <- function(x) {
+  if (length(x) != 1L || is.na(x) || !nzchar(trimws(x))) {
+    stop("A factor specification must be one non-empty string.", call. = FALSE)
+  }
+  pieces <- strsplit(x, ":", fixed = TRUE)[[1]]
+  if (length(pieces) != 2L) {
+    stop("Factor specifications must use 'Variable:Level1,Level2,...'.", call. = FALSE)
+  }
+  variable_name <- trimws(pieces[1])
+  factor_levels <- trimws(strsplit(pieces[2], ",", fixed = TRUE)[[1]])
+  if (!nzchar(variable_name) || length(factor_levels) < 2L || any(!nzchar(factor_levels))) {
+    stop("A factor specification requires a variable name and at least two levels.", call. = FALSE)
+  }
+  factor_levels <- gsub(" ", "_", factor_levels, fixed = TRUE)
+  if (anyDuplicated(factor_levels)) {
+    stop("Factor levels must be unique after spaces are replaced by underscores.", call. = FALSE)
+  }
+  list(name = variable_name, levels = factor_levels)
+}
+
+strip_random_terms <- function(formula_obj) {
+  if (!inherits(formula_obj, "formula")) stop("formula_obj must be a formula.", call. = FALSE)
+  if (!requireNamespace("lme4", quietly = TRUE)) stop("strip_random_terms() requires lme4.", call. = FALSE)
+  lme4::nobars(formula_obj)
+}
+
+validate_level_vectors <- function(var1_levels, var2_levels, sep) {
+  if (!length(var1_levels) || !length(var2_levels)) stop("Both level vectors must be non-empty.", call. = FALSE)
+  if (anyNA(var1_levels) || anyNA(var2_levels) || any(!nzchar(var1_levels)) || any(!nzchar(var2_levels))) stop("Factor levels must be non-missing and non-empty.", call. = FALSE)
+  if (anyDuplicated(var1_levels) || anyDuplicated(var2_levels)) stop("Factor levels must be unique within each variable.", call. = FALSE)
+  if (length(sep) != 1L || is.na(sep) || !nzchar(sep)) stop("sep must be one non-empty string.", call. = FALSE)
+  combined <- as.vector(outer(var1_levels, var2_levels, paste, sep = sep))
+  if (anyDuplicated(combined)) stop("Combined factor labels are not unique; choose another separator or revise level names.", call. = FALSE)
+  invisible(combined)
+}
+
+make_combi_levels <- function(var1_levels, var2_levels, sep = "_") {
+  validate_level_vectors(var1_levels, var2_levels, sep)
+}
+
+pairwise_index <- function(n) {
+  if (n < 2L) return(list())
+  utils::combn(seq_len(n), 2L, simplify = FALSE)
+}
+
+make_auto_contrasts <- function(var1_levels, var2_levels, sep = "_") {
+  combined_levels <- validate_level_vectors(var1_levels, var2_levels, sep)
+  output <- character()
+
+  for (var1_level in var1_levels) {
+    for (pair in pairwise_index(length(var2_levels))) {
+      denominator <- var2_levels[pair[1]]
+      numerator <- var2_levels[pair[2]]
+      display_name <- paste0(var1_level, ":", numerator, "-", denominator)
+      output[display_name] <- paste0(var1_level, sep, numerator, "-", var1_level, sep, denominator)
+    }
+  }
+  for (var2_level in var2_levels) {
+    for (pair in pairwise_index(length(var1_levels))) {
+      denominator <- var1_levels[pair[1]]
+      numerator <- var1_levels[pair[2]]
+      display_name <- paste0(var2_level, ":", numerator, "-", denominator)
+      output[display_name] <- paste0(numerator, sep, var2_level, "-", denominator, sep, var2_level)
+    }
+  }
+
+  unknown_terms <- setdiff(unique(unlist(strsplit(unname(output), "[-+]"))), combined_levels)
+  if (length(unknown_terms)) stop("Internal error while constructing automatic contrasts.", call. = FALSE)
+  output
+}
+
+.tokenise_contrast_expression <- function(expression) {
+  spaced <- gsub("([()+\\-*/])", " \\1 ", expression, perl = TRUE)
+  tokens <- strsplit(trimws(spaced), "\\s+")[[1]]
+  tokens[nzchar(tokens)]
+}
+
+expand_shorthand_contrast <- function(x, var1_levels, var2_levels, sep = "_") {
+  validate_level_vectors(var1_levels, var2_levels, sep)
+  x <- trimws(x)
+  if (!nzchar(x)) stop("A contrast expression may not be empty.", call. = FALSE)
+
+  colon_positions <- gregexpr(":", x, fixed = TRUE)[[1]]
+  if (identical(colon_positions, -1L)) return(x)
+  if (length(colon_positions) != 1L) stop("Malformed shorthand contrast: ", x, call. = FALSE)
+
+  pieces <- strsplit(x, ":", fixed = TRUE)[[1]]
+  anchor <- trimws(pieces[1])
+  expression <- trimws(pieces[2])
+  tokens <- .tokenise_contrast_expression(expression)
+
+  if (anchor %in% var1_levels) {
+    tokens <- vapply(tokens, function(token) {
+      if (token %in% var2_levels) paste0(anchor, sep, token) else token
+    }, character(1))
+  } else if (anchor %in% var2_levels) {
+    tokens <- vapply(tokens, function(token) {
+      if (token %in% var1_levels) paste0(token, sep, anchor) else token
+    }, character(1))
+  } else {
+    stop("Contrast anchor '", anchor, "' is not a configured factor level.", call. = FALSE)
+  }
+  paste(tokens, collapse = " ")
+}
+
+parse_contrast_text <- function(txt, var1_levels, var2_levels, sep = "_") {
+  validate_level_vectors(var1_levels, var2_levels, sep)
+  text <- paste(txt, collapse = "\n")
+  lines <- trimws(strsplit(text, "\n", fixed = TRUE)[[1]])
+  lines <- lines[nzchar(lines)]
+  if (!length(lines)) return(character())
+
+  output <- character()
+  for (line in lines) {
+    equals_positions <- gregexpr("=", line, fixed = TRUE)[[1]]
+    if (!identical(equals_positions, -1L)) {
+      if (length(equals_positions) != 1L) stop("Named contrast must contain exactly one '=': ", line, call. = FALSE)
+      pieces <- strsplit(line, "=", fixed = TRUE)[[1]]
+      contrast_name <- trimws(pieces[1])
+      expression <- trimws(pieces[2])
+      if (!nzchar(contrast_name) || !nzchar(expression)) stop("Named contrast has an empty name or expression: ", line, call. = FALSE)
+    } else {
+      contrast_name <- line
+      expression <- line
+    }
+    if (!grepl("-", expression, fixed = TRUE) && !grepl("+", expression, fixed = TRUE)) {
+      stop("Contrast expressions must include at least one '+' or '-': ", line, call. = FALSE)
+    }
+    output[contrast_name] <- expand_shorthand_contrast(expression, var1_levels, var2_levels, sep)
+  }
+  if (anyDuplicated(names(output))) stop("Contrast names must be unique.", call. = FALSE)
+  duplicated_expression <- duplicated(unname(output))
+  if (any(duplicated_expression)) warning("Duplicate contrast expressions removed: ", paste(names(output)[duplicated_expression], collapse = ", "))
+  output[!duplicated_expression]
+}
+
+.extract_simple_terms <- function(expression) {
+  cleaned <- gsub("[()]", "", expression)
+  tokens <- trimws(strsplit(cleaned, "[+-]")[[1]])
+  tokens[nzchar(tokens)]
+}
+
+make_result_row_metadata <- function(
+  contrast_name,
+  var1_name,
+  var2_name,
+  var1_levels,
+  var2_levels,
+  contrast_definitions = if (exists("contrast_vec", inherits = TRUE)) get("contrast_vec", inherits = TRUE) else character(),
+  combined_variable_name = if (exists("combi_varname", inherits = TRUE)) get("combi_varname", inherits = TRUE) else paste(var1_name, var2_name, sep = "_"),
+  combined_separator = if (exists("combi_sep", inherits = TRUE)) get("combi_sep", inherits = TRUE) else "_"
+) {
+  if (length(contrast_name) != 1L || is.na(contrast_name) || !nzchar(contrast_name)) stop("contrast_name must be one non-empty string.", call. = FALSE)
+
+  if (grepl(":", contrast_name, fixed = TRUE)) {
+    pieces <- strsplit(contrast_name, ":", fixed = TRUE)[[1]]
+    if (length(pieces) == 2L) {
+      subset_level <- pieces[1]
+      rhs <- pieces[2]
+      if (subset_level %in% var1_levels) {
+        return(list(Factor2 = var1_name, Subset = subset_level, Main_Factor = var2_name, Contrast = gsub("-", " - ", rhs, fixed = TRUE)))
+      }
+      if (subset_level %in% var2_levels) {
+        return(list(Factor2 = var2_name, Subset = subset_level, Main_Factor = var1_name, Contrast = gsub("-", " - ", rhs, fixed = TRUE)))
+      }
+    }
+    return(list(Factor2 = "Custom", Subset = "Custom", Main_Factor = "Custom", Contrast = contrast_name))
+  }
+
+  if (identical(combined_variable_name, paste0(var1_name, combined_separator, var2_name)) && contrast_name %in% names(contrast_definitions)) {
+    detailed_expression <- unname(contrast_definitions[[contrast_name]])
+    terms <- unique(.extract_simple_terms(detailed_expression))
+    if (length(terms) == 2L) {
+      return(list(Factor2 = "N-A", Subset = "N-A", Main_Factor = combined_variable_name, Contrast = gsub("-", " - ", gsub(" ", "", detailed_expression), fixed = TRUE)))
+    }
+  }
+  list(Factor2 = "Custom", Subset = "Custom", Main_Factor = "Custom", Contrast = contrast_name)
+}
+```

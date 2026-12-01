@@ -1,0 +1,106 @@
+### `r expt_desc`
+
+```{r render-de-summary-plots, fig.width=10, fig.height=5, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+required_objects <- c(
+  "expt_desc", "fig_list", "common_legend_pos", "outgraph_name",
+  "outtable_name", "top_results_tmp"
+)
+missing_objects <- required_objects[
+  !vapply(required_objects, exists, logical(1), inherits = TRUE)
+]
+if (length(missing_objects)) {
+  stop(
+    "ggarrange_multiplots_kable_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (length(expt_desc) != 1L || is.na(expt_desc) || !nzchar(as.character(expt_desc))) {
+  stop("expt_desc must be one non-empty value.", call. = FALSE)
+}
+if (!is.list(fig_list) || is.null(names(fig_list)) || !expt_desc %in% names(fig_list)) {
+  stop("fig_list must be a named list containing an entry for expt_desc.", call. = FALSE)
+}
+experiment_plots <- fig_list[[expt_desc]]
+if (!is.list(experiment_plots) || is.null(names(experiment_plots))) {
+  stop("fig_list[[expt_desc]] must be a named list of plots.", call. = FALSE)
+}
+required_plot_names <- c("volcano", "MA", "top_n_genes")
+missing_plot_names <- setdiff(required_plot_names, names(experiment_plots))
+if (length(missing_plot_names)) {
+  stop(
+    "The experiment plot list is missing: ",
+    paste(missing_plot_names, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+is_supported_plot <- function(x) {
+  inherits(x, c("ggplot", "grob", "gtable", "ggarrange"))
+}
+invalid_plot_names <- required_plot_names[
+  !vapply(experiment_plots[required_plot_names], is_supported_plot, logical(1))
+]
+if (length(invalid_plot_names)) {
+  stop(
+    "Unsupported plot object(s): ",
+    paste(invalid_plot_names, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+allowed_legend_positions <- c("", "top", "bottom", "left", "right", "none")
+if (length(common_legend_pos) != 1L || is.na(common_legend_pos) ||
+    !common_legend_pos %in% allowed_legend_positions) {
+  stop(
+    "common_legend_pos must be empty or one of: ",
+    paste(allowed_legend_positions[-1], collapse = ", "),
+    call. = FALSE
+  )
+}
+if (length(outgraph_name) != 1L || is.na(outgraph_name) || !nzchar(outgraph_name)) {
+  stop("outgraph_name must be one non-empty path.", call. = FALSE)
+}
+if (length(outtable_name) != 1L || is.na(outtable_name) || !nzchar(outtable_name)) {
+  stop("outtable_name must be one non-empty path.", call. = FALSE)
+}
+if (!is.data.frame(top_results_tmp)) {
+  top_results_tmp <- as.data.frame(top_results_tmp, check.names = FALSE)
+}
+
+use_common_legend <- nzchar(common_legend_pos) && common_legend_pos != "none"
+summary_plot <- ggpubr::ggarrange(
+  plotlist = experiment_plots[c("volcano", "MA")],
+  nrow = 1,
+  ncol = 2,
+  labels = "AUTO",
+  common.legend = use_common_legend,
+  legend = if (use_common_legend) common_legend_pos else NULL
+)
+print(summary_plot)
+out_msg <- paste0("See ", outgraph_name, " and ", outtable_name, " for results.")
+```
+
+```{r render-top-genes-and-export, fig.width=10, fig.height=7, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+print(experiment_plots[["top_n_genes"]])
+dir.create(dirname(outtable_name), recursive = TRUE, showWarnings = FALSE)
+utils::write.table(
+  top_results_tmp,
+  file = outtable_name,
+  col.names = TRUE,
+  row.names = FALSE,
+  quote = FALSE,
+  sep = "\t"
+)
+```
+
+```{r render-optional-goi-panel, fig.width=10, fig.height=7, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+if ("goi50" %in% names(experiment_plots)) {
+  if (!is_supported_plot(experiment_plots[["goi50"]])) {
+    stop("The optional goi50 object is not a supported plot.", call. = FALSE)
+  }
+  print(experiment_plots[["goi50"]])
+}
+cat(out_msg, "\n")
+```

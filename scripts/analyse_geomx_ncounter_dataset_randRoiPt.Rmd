@@ -1,0 +1,708 @@
+---
+title: "GeoMx DSP protein analysis from nCounter spreadsheet output"
+code_author: "Louie van de Lagemaat"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: cerulean
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    self_contained: false
+params:
+  data_xlsx: "geomx_ncounter_counts.xlsx"
+  data_sheet: 1
+  pheno_xlsx: "phenotype_metadata.xlsx"
+  pheno_tab: "for_analysis"
+  var1: "Type:Normal,Dysplasia,Cancer"
+  var2s: "Stain:CD45,COL1A1,PanCK"
+  contrasts_txt: "Cancer:Col-CD45=Cancer_COL1A1-Cancer_CD45|Cancer:PanCK-Col=Cancer_PanCK-Cancer_COL1A1|IntCanDysPanCol=(Cancer_PanCK-Dysplasia_PanCK)-(Cancer_COL1A1-Dysplasia_COL1A1)"
+  random_var: "Patient / ROI.number"
+  qc_minNuclei: 20
+  qc_minArea: 5000
+  qc_minFovFraction: 0.9
+  qc_genesPerSampleThreshGe: 0.25
+  out_dir: "./results"
+  roi_label_col: "ROI..Label."
+  segment_label_col: "Segment..Name..Label."
+  pheno_roi_col: "ROI"
+  fov_count_col: "Fov.count"
+  fov_counted_col: "Fov.counted"
+  target_name_col: "Target.name..display.name."
+  area_col: "AOI.surface.area"
+  qc_colour_var: "Type"
+---
+
+## Scope and input contract
+
+This analysis imports a matrix-style Bruker GeoMx DSP protein spreadsheet with nCounter readout, merges ROI-level phenotype information, performs control-based quality assessment, and fits contrast-based differential-expression models using `variancePartition::dream`.
+
+The YAML defaults retain the metadata headings used by the source project. If another export uses different headings, change the relevant YAML values rather than editing the analysis code. This version supports one primary variable and one secondary variable per render, with optional nested random effects such as `Patient / ROI.number`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = NA, fig.keep = "high")
+required_parameter_names <- c("data_xlsx", "data_sheet", "pheno_xlsx", "pheno_tab", "var1", "var2s", "contrasts_txt", "random_var", "qc_minNuclei", "qc_minArea", "qc_minFovFraction", "qc_genesPerSampleThreshGe", "out_dir", "roi_label_col", "segment_label_col", "pheno_roi_col", "fov_count_col", "fov_counted_col", "target_name_col", "area_col", "qc_colour_var")
+missing_parameter_names <- setdiff(required_parameter_names, names(params))
+if (length(missing_parameter_names)) stop("Missing required parameters: ", paste(missing_parameter_names, collapse = ", "), call. = FALSE)
+params_data_xlsx <- as.character(params$data_xlsx)
+params_data_sheet <- params$data_sheet
+params_pheno_xlsx <- as.character(params$pheno_xlsx)
+params_pheno_tab <- params$pheno_tab
+params_var1_spec <- as.character(params$var1)
+params_var2s_spec <- as.character(params$var2s)
+params_contrasts_txt <- as.character(params$contrasts_txt)
+params_random_var <- as.character(params$random_var)
+params_qc_minNuclei <- as.numeric(params$qc_minNuclei)
+params_qc_minArea <- as.numeric(params$qc_minArea)
+params_qc_minFovFraction <- as.numeric(params$qc_minFovFraction)
+params_qc_genesPerSampleThreshGe <- as.numeric(params$qc_genesPerSampleThreshGe)
+params_out_dir <- as.character(params$out_dir)
+params_roi_label_col <- as.character(params$roi_label_col)
+params_segment_label_col <- as.character(params$segment_label_col)
+params_pheno_roi_col <- as.character(params$pheno_roi_col)
+params_fov_count_col <- as.character(params$fov_count_col)
+params_fov_counted_col <- as.character(params$fov_counted_col)
+params_target_name_col <- as.character(params$target_name_col)
+params_area_col <- as.character(params$area_col)
+params_qc_colour_var <- as.character(params$qc_colour_var)
+analysis_parameters <- mget(ls(pattern = "^params_"), inherits = FALSE)
+required_packages <- c("openxlsx", "GeomxTools", "Biobase", "dplyr", "tidyr", "ggplot2", "edgeR", "limma", "variancePartition", "RColorBrewer", "pheatmap", "ggplotify", "seriation", "ggrepel")
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) stop("Required packages are unavailable: ", paste(missing_packages, collapse = ", "), call. = FALSE)
+if (!file.exists(params_data_xlsx)) stop("GeoMx workbook not found: ", params_data_xlsx, call. = FALSE)
+if (!file.exists(params_pheno_xlsx)) stop("Phenotype workbook not found: ", params_pheno_xlsx, call. = FALSE)
+if (!nzchar(params_contrasts_txt)) stop("contrasts_txt must define at least one contrast.", call. = FALSE)
+if (!is.finite(params_qc_genesPerSampleThreshGe) || params_qc_genesPerSampleThreshGe < 0 || params_qc_genesPerSampleThreshGe > 1) stop("qc_genesPerSampleThreshGe must lie in [0,1].", call. = FALSE)
+dir.create(params_out_dir, recursive = TRUE, showWarnings = FALSE)
+parse_factor_spec <- function(specification, label) {
+  pieces <- strsplit(specification, ":", fixed = TRUE)[[1]]
+  if (length(pieces) != 2L || !nzchar(pieces[1])) stop(label, " must use column:level1,level2 syntax.", call. = FALSE)
+  levels <- trimws(strsplit(pieces[2], ",", fixed = TRUE)[[1]])
+  if (length(levels) < 2L || any(!nzchar(levels))) stop(label, " must define at least two levels.", call. = FALSE)
+  list(name = trimws(pieces[1]), levels = gsub(" ", "_", levels, fixed = TRUE))
+}
+var1_definition <- parse_factor_spec(params_var1_spec, "var1")
+var2_definitions <- lapply(strsplit(params_var2s_spec, ";", fixed = TRUE)[[1]], parse_factor_spec, label = "var2s")
+if (length(var2_definitions) != 1L) stop("Exactly one var2 definition is supported per render.", call. = FALSE)
+params_var1 <- var1_definition$name
+params_var1_levels <- rev(var1_definition$levels)
+params_var2s <- var2_definitions[[1]]$name
+params_var2s_levels <- stats::setNames(list(rev(var2_definitions[[1]]$levels)), params_var2s)
+params_random_var <- gsub(" ", "", params_random_var, fixed = TRUE)
+rand_vars <- if (nzchar(params_random_var)) strsplit(params_random_var, "/", fixed = TRUE)[[1]] else character()
+combi_varname <- paste(params_var1, params_var2s, sep = "_")
+main_formula_fixed <- stats::reformulate(combi_varname, intercept = FALSE)
+main_formula <- if (nzchar(params_random_var)) stats::as.formula(paste0("~ 0 + ", combi_varname, " + (1 | ", params_random_var, ")")) else main_formula_fixed
+suppressPackageStartupMessages({
+  library(GeomxTools); library(Biobase); library(dplyr); library(tidyr)
+  library(ggplot2); library(limma); library(variancePartition); library(edgeR); library(ggrepel)
+})
+```
+
+## Parse the GeoMx/nCounter workbook
+
+The importer detects the expression block and the accompanying analyte and segment metadata from the mixed-layout worksheet.
+
+```{r parser-definition}
+combi_varname <- params_var1
+if (params_var2s != "") {
+  combi_varname <- paste0(params_var1, "_", params_var2s)
+}
+
+main_formula <- as.formula(paste0("~ 0 + ", combi_varname, ifelse(params_random_var == "", "", paste0(" + ( 1 | ", params_random_var, ")"))))
+main_formula_fixed <- as.formula(paste0("~ 0 + ", combi_varname))
+
+parse_geomx_ncounter_excel <- function(
+    geomx_xlsx_path,
+    geomx_xlsx_sheet = 1,
+    pheno_xlsx_path,
+    pheno_xlsx_sheet = 1,
+    annotation_pkc = c(),
+    numeric_col_threshold = 0.6,  # fraction numeric -> expression column
+    numeric_row_threshold = 0.6,  # fraction numeric in expr columns -> first data row
+    header_row_for_names = "auto",# "auto" or an integer row index (relative to sheet)
+    expr_cols_override = NULL,    # integer indices of expression columns (optional)
+    row_id_preference = c("aoi", "segment", "roi", "name", "label"), # used to form rownames
+    trim_empty = TRUE
+) {
+  raw <- read.xlsx(geomx_xlsx_path, sheet = geomx_xlsx_sheet, colNames = FALSE, skipEmptyRows = FALSE, skipEmptyCols = FALSE)
+
+  M <- as.matrix(data.frame(lapply(raw, function(x) ifelse(is.na(x), "", as.character(x))),
+                            check.names = FALSE))
+
+  if (trim_empty) {
+    keep_rows <- apply(M, 1, function(r) any(nzchar(r)))
+    keep_cols <- apply(M, 2, function(c) any(nzchar(c)))
+    M <- M[keep_rows, keep_cols, drop = FALSE]
+  }
+
+  nr <- nrow(M); nc <- ncol(M)
+  if (nr == 0 || nc == 0) stop("The sheet appears to be empty after trimming.")
+
+  is_num <- function(x) {
+    suppressWarnings(!is.na(as.numeric(x)) & nzchar(x))
+  }
+
+  if (is.null(expr_cols_override)) {
+    num_frac_by_col <- sapply(seq_len(nc), function(j) {
+      mean(is_num(M[, j]), na.rm = TRUE)
+    })
+    expr_cols <- which(num_frac_by_col >= numeric_col_threshold)
+  } else {
+    expr_cols <- expr_cols_override
+  }
+
+  if (length(expr_cols) == 0) stop("Auto-detection found no expression columns. Try lowering 'numeric_col_threshold' or set 'expr_cols_override'.")
+
+  meta_cols <- setdiff(seq_len(nc), expr_cols)
+  if (length(meta_cols) == 0) stop("Auto-detection found no metadata columns to the left—are you sure the sheet is in wide format?")
+
+  num_frac_by_row_in_expr <- sapply(seq_len(nr), function(i) {
+    mean(is_num(M[i, expr_cols]), na.rm = TRUE)
+  })
+
+  last_metadata_row <- max(which(num_frac_by_row_in_expr < numeric_row_threshold))
+  first_data_row <- last_metadata_row + 1
+  if (is.na(first_data_row) || first_data_row <= 1) {
+    stop("Could not infer a block of column-metadata rows at the top. Consider tweaking 'numeric_row_threshold' or supply 'header_row_for_names'.")
+  }
+  col_md_rows <- seq_len(first_data_row - 1)
+  data_rows   <- seq(from = first_data_row, to = nr)
+
+  n_col_md_headers <- apply(M[col_md_rows,meta_cols], 2, function(x) length(which(nzchar(x))))
+  best_col_md_name_col <- which.max(n_col_md_headers)
+  md_row_labels <- as.character(M[col_md_rows, best_col_md_name_col])
+
+  col_md_raw <- M[col_md_rows, expr_cols, drop = FALSE]
+  if (identical(header_row_for_names, "auto")) {
+    analyte_names <- M[col_md_rows[length(col_md_rows)], expr_cols]
+  } else {
+    analyte_names <- M[as.integer(header_row_for_names), expr_cols]
+  }
+  if (all(!nzchar(analyte_names))) {
+    analyte_names <- paste0("tmp_name_", seq_along(expr_cols), ".RCC")
+  }
+  col_md <- as.data.frame(t(col_md_raw), stringsAsFactors = FALSE, check.names = FALSE)
+  colnames(col_md) <- make.names(md_row_labels, unique = TRUE)
+  rownames(col_md) <- analyte_names
+
+  row_md_raw <- M[data_rows, meta_cols, drop = FALSE]
+  row_md_colnames <- M[col_md_rows[length(col_md_rows)], meta_cols]
+  row_md_colnames <- gsub("^#", "", row_md_colnames)
+  if (all(!nzchar(row_md_colnames)) && length(col_md_rows) > 1) {
+    row_md_colnames <- M[col_md_rows[length(col_md_rows)-1], meta_cols]
+  }
+  if (all(!nzchar(row_md_colnames))) {
+    row_md_colnames <- paste0("meta_col_", seq_along(meta_cols))
+  }
+  colnames(row_md_raw) <- make.names(row_md_colnames, unique = TRUE)
+  row_md <- as.data.frame(row_md_raw, stringsAsFactors = FALSE, check.names = FALSE)
+
+  expr_raw <- M[data_rows, expr_cols, drop = FALSE]
+  storage.mode(expr_raw) <- "character"
+  expr <- suppressWarnings(matrix(as.integer(as.numeric(expr_raw)),
+                                  nrow = nrow(expr_raw), ncol = ncol(expr_raw)))
+  colnames(expr) <- analyte_names
+  rownames(expr) <- NULL
+
+  rn <- NULL
+  if (!is.null(row_md) && nrow(row_md) > 0) {
+    hdr <- tolower(colnames(row_md))
+    hit <- NULL
+    for (kw in tolower(row_id_preference)) {
+      pos <- which(grepl(kw, hdr, fixed = TRUE))[1]
+      if (!is.na(pos)) { hit <- pos; break }
+    }
+    if (!is.null(hit)) {
+      rn <- row_md[[hit]]
+    } else if (ncol(row_md) >= 1) {
+      rn <- row_md[[1]]
+    }
+    if (!is.null(rn)) {
+      rn <- ifelse(is.na(rn) | rn == "", paste0("Row_", seq_len(nrow(row_md))), rn)
+      rownames(expr) <- make.names(rn, unique = TRUE)
+      rownames(row_md) <- rownames(expr)
+    }
+  }
+
+  tmp <- col_md
+  tmp <- tmp %>% rename(FovCount = all_of(params_fov_count_col), FovCounted = all_of(params_fov_counted_col)) %>%
+    mutate(BindingDensity = as.numeric(BindingDensity),
+           FovCount = as.integer(as.numeric(FovCount)),
+           FovCounted = as.integer(as.numeric(FovCounted)))
+  rownames(tmp) <- colnames(expr)
+  col_md_san <- tmp
+
+  pheno_data_raw <- read.xlsx(pheno_xlsx_path, sheet = pheno_xlsx_sheet, colNames = TRUE, skipEmptyRows = FALSE, skipEmptyCols = FALSE)
+
+  pheno_data <- col_md %>% select(all_of(c(params_roi_label_col, params_segment_label_col))) %>%
+    right_join(pheno_data_raw, by = stats::setNames(params_pheno_roi_col, params_roi_label_col)) %>%
+    filter(!is.na(.data[[params_roi_label_col]])) %>%
+    mutate(SegmentUniqueName = paste0(.data[[params_roi_label_col]], "_", .data[[params_segment_label_col]])) %>%
+    select(-all_of(c(params_roi_label_col, params_segment_label_col)))
+  rownames(pheno_data) <- colnames(expr)
+
+  tmp <- row_md
+  tmp <- tmp %>% rename(TargetName = all_of(params_target_name_col)) %>%
+    mutate(IsControl = CodeClass %in% c("Control", "Negative", "Positive"),
+           ControlConc = if_else(CodeClass == "Endogenous", NA, if_else(CodeClass == "Negative", 0, 1)))
+  row_md_san <- tmp
+
+  gset <- NanoStringGeoMxSet(
+    assayData = assayDataNew(exprs = as.matrix(expr)),
+    phenoData = AnnotatedDataFrame(data = pheno_data),
+    featureData = AnnotatedDataFrame(data = row_md_san),
+    protocolData= AnnotatedDataFrame(data = col_md_san),
+    featureType = "Target",
+    analyte = "Protein",
+    check = FALSE # don't validate GeoMxSet object - when TRUE object won't load
+  )
+
+  if (FALSE) tryCatch(validObject(gset), error = function(e) message("Validity error: ", e$message))
+
+  return(gset)
+}
+
+
+```
+
+## Construct the GeoMx object
+
+Phenotype rows are joined to the ROI labels from the instrument export, then expression and metadata are assembled as a `NanoStringGeoMxSet`.
+
+```{r construct-geomx-object}
+data <- parse_geomx_ncounter_excel(
+  geomx_xlsx_path = params_data_xlsx,
+  pheno_xlsx_path = params_pheno_xlsx,
+  pheno_xlsx_sheet = params_pheno_tab)
+
+phenoData(data)@data[,params_var1] <- factor(phenoData(data)@data[,params_var1], levels = params_var1_levels)
+if (params_random_var != "") {
+  if (grepl("/", params_random_var)) { # it's a complicated patient / roi term
+    params_random_var <- gsub(" ", "", params_random_var)
+    rand_vars <- unlist(strsplit(params_random_var, "/"))
+    for (var_n in rand_vars) {
+      phenoData(data)@data[,var_n] <- factor(phenoData(data)@data[,var_n])
+    }
+    table(sData(data)[,c(params_var1, params_var2s, rand_vars)])
+  } else {
+    rand_vars <- params_random_var
+    phenoData(data)@data[,params_random_var] <- factor(phenoData(data)@data[,params_random_var]) # the random effect
+    table(sData(data)[,c(params_var1, params_var2s, params_random_var)])
+  }
+} else {
+  table(sData(data)[,c(params_var1, params_var2s)])
+}
+
+if (params_var2s != "") {
+  pData(data)[, combi_varname] <- interaction(sData(data)[,params_var1], sData(data)[,params_var2s], sep = "_") # only 1 var2 in this case
+}
+
+
+```
+
+## Quality control
+
+Control probes, endogenous-target ranges, estimated LOQ, segment area, field-of-view coverage and binding density are inspected. Segments with too few endogenous targets above LOQ are flagged.
+
+```{r quality-control}
+aoi_labels_char <- paste(protocolData(data)@data$ROI_ID, protocolData(data)@data$Segment.Tags, sep = " ")
+aoi_labels <- factor(aoi_labels_char, levels = aoi_labels_char)
+protocolData(data)$QC_flags <- ""
+
+neg_targets <- which(as(featureData(data), "data.frame")[,"CodeClass"] == "Negative")
+neg_target_data_df <- as.data.frame(t(as.matrix(assayData(data)[["exprs"]][neg_targets,, drop = FALSE])+1)) # assume multiple rows, add one to data
+colnames(neg_target_data_df) <- paste0("neg.", colnames(neg_target_data_df))
+pos_targets <- which(as(featureData(data), "data.frame")[,"CodeClass"] == "Positive")
+pos_target_data_df <- as.data.frame(t(as.matrix(assayData(data)[["exprs"]][pos_targets,, drop = FALSE])+1)) # assume multiple rows, add one to data
+colnames(pos_target_data_df) <- paste0("pos.", colnames(pos_target_data_df))
+
+ctl_target_data_long <- data.frame(aoi_labels = aoi_labels,
+                                   neg_target_data_df,
+                                   pos_target_data_df) %>%
+  pivot_longer(cols = -aoi_labels, names_to = "src")
+
+endo_targets <- which(as(featureData(data), "data.frame")[,"CodeClass"] == "Endogenous")
+endo_target_data_df <- as.data.frame(t(as.matrix(assayData(data)[["exprs"]][endo_targets,, drop = FALSE])+1)) # assume multiple rows, add one to data
+p10 <- apply(as.matrix(endo_target_data_df), 1, quantile, probs = 0.1)
+p90 <- apply(as.matrix(endo_target_data_df), 1, quantile, probs = 0.9)
+endo_whiskers <- data.frame(aoi_labels = aoi_labels, endo_p10 = p10, endo_p90 = p90)
+endo_whiskers_long <- endo_whiskers %>% pivot_longer(cols = -aoi_labels, names_to = "src")
+geomean2sd <- function(x) {
+  no_na <- x[which(!is.na(x))]
+  if (length(no_na) == 0) return(c(NA,NA))
+  logged <- log(no_na)
+  geomean <- exp(mean(logged))
+  geomean2sd <- exp(mean(logged) + 2*sd(logged))
+  return(c(geomean, geomean2sd))
+}
+loq_df <- data.frame(matrix(apply(as.matrix(neg_target_data_df), 1, geomean2sd), ncol = 2, byrow = TRUE, dimnames = list(rownames(neg_target_data_df), c("neggeomean", "loq"))))
+loq_df$aoi_labels <- aoi_labels
+
+plot_colours_all <- brewer.pal(n = 9, name = "Set1")
+plot_colours <- plot_colours_all[1:(ncol(neg_target_data_df)+ncol(pos_target_data_df))]
+names(plot_colours) <- unique(ctl_target_data_long$src)
+
+pQC <- ggplot() +
+  geom_ribbon(data = endo_whiskers,
+              aes(x = aoi_labels,
+                  ymin = endo_p10,
+                  ymax = endo_p90,
+                  group = 1),
+              fill = "black",
+              alpha = 0.1) +
+  geom_line(data = ctl_target_data_long,
+            aes(x = aoi_labels,
+                y = value,
+                color = src,
+                group = src)) +
+  geom_line(data = loq_df,
+            aes(x = aoi_labels,
+                y = loq,
+                group = 1),
+            color = "black",
+            linetype = "dashed",
+            linewidth = 0.8) +
+  scale_y_log10() +
+  theme_classic() +
+  ggtitle("Positive and Negative Controls, Expression range (10-90 percentiles, grey) and LOQ (dashed)") +
+  xlab("AOI labels") +
+  ylab("Counts") +
+  theme(axis.text.x = element_text(hjust = 0, angle = -60))
+pdf(paste0(params_out_dir, "/QC_expr_loq.pdf"), height = 4, width = 20)
+print(pQC)
+dev.off()
+
+LOQ_target_cutoff <- params_qc_genesPerSampleThreshGe
+targets_pass <- integer(nrow(endo_target_data_df))
+names(targets_pass) <- aoi_labels_char
+for (i in 1:nrow(endo_target_data_df)) {
+  targets_pass[i] <- length(which(as.matrix(endo_target_data_df)[i,] > loq_df$loq[i]))
+  if (targets_pass[i] <= LOQ_target_cutoff * ncol(endo_target_data_df)) {
+    protocolData(data)$QC_flags[i] <- paste0(protocolData(data)$QC_flags[i], "low_targets_over_LOQ;")
+  }
+}
+
+protocolData(data)@data[[params_area_col]] <- as.numeric(protocolData(data)@data[[params_area_col]])
+pAOI <- ggplot(sData(data), aes(x = log2(.data[[params_area_col]]), fill = .data[[params_qc_colour_var]], color = .data[[params_qc_colour_var]])) + geom_density(alpha = 0.2) + theme_classic()
+pFOV <- ggplot(sData(data), aes(x = .data$FovCounted/.data$FovCount, fill = .data[[params_qc_colour_var]], color = .data[[params_qc_colour_var]])) + geom_density(alpha = 0.2) + theme_classic()
+pBD <- ggplot(sData(data), aes(x = .data$BindingDensity, fill = .data[[params_qc_colour_var]], color = .data[[params_qc_colour_var]])) + geom_density(alpha = 0.2) + theme_classic()
+pdf(paste0(params_out_dir, "/QC_protocol.pdf"), height = 4, width = 6)
+print(pAOI)
+print(pFOV)
+print(pBD)
+dev.off()
+
+data <- data[,which(sData(data)$QC_flags == "")]
+pos_target_data_df <- pos_target_data_df
+
+
+```
+
+## Differential-expression model
+
+Counts are filtered and TMM-normalised with edgeR. The configured fixed and random effects are fitted using dream.
+
+```{r differential-expression}
+X <- model.matrix(main_formula_fixed, data = sData(data))
+colnames(X) <- sub(paste0("^",combi_varname), "", colnames(X)) # strip the prefix off column names to ensure user-supplied contrasts match these names in makeContrasts
+
+contrasts_vec <- c()
+contrasts_nms <- c()
+contrasts_split <- unlist(strsplit(params_contrasts_txt, "|", fixed = TRUE))
+for (contrast_txt in contrasts_split) {
+  if (grepl("=", contrast_txt)) { # a named contrast
+    split_rslt <- unlist(strsplit(contrast_txt, "="))
+    if (grepl(",", split_rslt[2])) {
+      stop(paste0("formula of named contrast ", contrast_txt, " should not contain commas"))
+    }
+    if (!grepl("-", split_rslt[2])) {
+      stop(paste0("formula of named contrast ", contrast_txt, " missing a '-' character"))
+    } else {
+      contrast_elems <- unlist(strsplit(split_rslt[2], "-"))
+      contrast_prefix <- if (length(contrast_elems) == 2) "SIMPLE" else "COMPLEX" # for simple contrasts, factor levels will be shown in axis titles
+    }
+    contrasts_nms <- c(contrasts_nms, split_rslt[1])
+    contrasts_vec <- c(contrasts_vec, paste0(contrast_prefix, ":", split_rslt[2]))
+  } else if (grepl(",", contrast_txt)) { # a series of levels to expand
+    if (grepl("(\\+|\\-)", contrast_txt)) {
+      stop(paste0("comma-separated levels ", contrast_txt, " cannot contain + or - characters"))
+    }
+    csep_levels <- unlist(strsplit(contrast_txt, ","))
+    if (length(csep_levels) < 2) {
+      stop(paste0("comma-separated levels ", contrast_txt, " require 2 or more levels to form a contrast"))
+    }
+    for (i in 2:length(csep_levels)) {
+      for (j in 1:(i-1)) {
+        contr <- paste(csep_levels[i], csep_levels[j], sep = "-")
+        contrasts_nms <- c(contrasts_nms, contr)
+        contrasts_vec <- c(contrasts_vec, paste0("SIMPLE:", contr))
+      }
+    }
+  } else if (grepl("-", contrast_txt)) { # an unnamed plain contrast containing at least one - character
+    contrast_elems <- unlist(strsplit(contrast_txt, "-"))
+    contrast_prefix <- if (length(contrast_elems) == 2) "SIMPLE" else "COMPLEX" # for simple contrasts, factor levels will be shown in axis titles
+    contrasts_nms <- c(contrasts_nms, contrast_txt)
+    contrasts_vec <- c(contrasts_vec, paste0(contrast_prefix, ":", contrast_txt))
+  } else {
+    stop(paste0("contrast ", contrast_txt, " not properly formed with a '-' character"))
+  }
+}
+if (length(which(duplicated(contrasts_vec))) > 0) {
+  dups <- unique(contrasts_vec[which(duplicated(contrasts_vec))])
+  warning(paste0("contrast(s) found in duplicate: ", paste0(dups, collapse = ", ")))
+  keep <- which(!duplicated(contrasts_vec))
+  contrasts_nms <- contrasts_nms[keep]
+  contrasts_vec <- contrasts_vec[keep]
+}
+sink(stderr()); print("contrasts vec and names"); print(rbind(contrasts_nms, contrasts_vec)); print("design_mtx"); print(X); print(combi_varname); sink()
+L <- makeContrasts(contrasts = gsub("^(SIMPLE|COMPLEX):", "", contrasts_vec), levels = colnames(X))
+sink(stderr()); print("head(contrasts)"); print(head(L)); sink()
+colnames(L) <- contrasts_nms
+Ltmp <- L # use for finding samples in each contrast
+rownames(L) <- paste0(combi_varname, rownames(L)) # add varname back to create rownames expected by dream
+sink(stderr()); print("contrasts with sanitised names"); print(L); sink()
+
+if (packageVersion("lme4") > "1.1-38") {
+  warning("Known issue: dream() mixed models may fail with lme4 >= 2.0.x. Consider downgrading lme4.")
+}
+
+assayDataElementNames(data) # [1] "exprs"    "exprs_lognorm" "exprs_norm"    "log_counts"
+count_matrix <- assayDataElement(data, elt = "exprs") # raw counts
+sample_metadata <- phenoData(data)@data
+gene_metadata <- featureData(data)@data
+
+library(edgeR)
+dge <- DGEList(counts = count_matrix, genes = gene_metadata, samples = sample_metadata)
+
+keep <- filterByExpr(dge, group = sample_metadata[, combi_varname]) # min.count = 10, min.total.count = 15 defaults
+dge <- dge[keep, , keep.lib.sizes = FALSE] # no genes lost
+
+dge <- calcNormFactors(dge)
+
+library(variancePartition)
+
+de_method <- "voom" # "voom" or "log_cpm"
+if (de_method == "voom") { # less conservative
+  vobjDream <- voomWithDreamWeights(
+    dge, main_formula, sample_metadata, plot = TRUE
+  )
+  fit <- dream(vobjDream, main_formula, sample_metadata, L = L, ddf = "Kenward-Roger", REML = TRUE, useWeights = FALSE) # specifying ddf, REML, useWeights makes the analysis more conservative
+  fit <- eBayes(fit, robust = TRUE) # gene information sharing by shrinkng the variance to conform to the trend. ~30 genes is too few for this, especially when there are few samples supporting a contrast
+} else if (de_method == "log_cpm") { # more conservative
+  log_cpm <- cpm(dge, log = TRUE, prior.count = 0.5)
+  fit <- dream(exprObj = log_cpm, formula = main_formula, data = sample_metadata, L = L, ddf = "Kenward-Roger", REML = TRUE, useWeights = FALSE)
+  if (main_formula == main_formula_fixed) { # we are computing fixed effects only and need an eBayes step
+    fit <- eBayes(fit, robust = TRUE)
+  }
+} else {
+  stop(paste0("de_method '", de_method,"' unspecified or unrecognised"))
+}
+
+Bg <- fit$coefficients[, colnames(fit$design), drop = FALSE] # coefficients of each distinct level of the main effect (dim: #genes x #levels)
+mat_adj <- Bg %*% t(fit$design) + residuals(fit) # multiple columns of a particular main level, duplicated, then with residuals added in.
+
+result <- data.frame()
+hmaps <- list()
+for (cnl in colnames(L)) {
+  if (de_method == "voom") {
+    tmp <- topTable(fit, coef = cnl, number = Inf)
+  } else if (de_method == "log_cpm") {
+    if (main_formula == main_formula_fixed) { # fixed effects only
+      tmp <- topTable(fit, coef = cnl, number = Inf)
+    } else {
+      tmp <- data.frame(
+        gene        = rownames(fit$coefficients),
+        logFC       = fit$coefficients[, cnl],
+        AveExpr     = rowMeans(log_cpm, na.rm = TRUE),
+        P.Value     = fit$p.value[, cnl],
+        adj.P.Val   = p.adjust(fit$p.value[, cnl], method = "BH"), # method "holm" is more conservative
+        stringsAsFactors = FALSE
+      )
+      tmp <- tmp[order(tmp$P.Value), ]
+    }
+    tmp <- data.frame(dge$genes[rownames(tmp),], tmp, stringsAsFactors = FALSE) # add gene metadata
+  }
+  tmp$sign_logp <- -log10(tmp$P.Value)*sign(tmp$logFC)
+  tmp$other_factor_subset <- cnl
+  tmp$contrast <- cnl
+  tmp$trt_p <- tmp$P.Value
+  tmp$log2FC <- tmp$logFC
+  tmp$target <- tmp$TargetName
+
+  this_contrast <- fit$contrasts[,cnl]
+  this_c_pos <- names(this_contrast)[which(this_contrast > 0)]
+  this_c_neg <- names(this_contrast)[which(this_contrast < 0)]
+  samples_pos <- apply(fit$design[,this_c_pos, drop = FALSE], 1, sum)
+  samples_pos <- names(samples_pos)[which(samples_pos > 0)]
+  samples_neg <- apply(fit$design[,this_c_neg, drop = FALSE], 1, sum)
+  samples_neg <- names(samples_neg)[which(samples_neg > 0)]
+  tmp$ref_n <- length(samples_neg)
+  tmp$other_n <- length(samples_pos)
+  tmp$ref_mean <- apply(mat_adj[rownames(tmp), samples_neg, drop = FALSE], 1, mean, na.rm = TRUE)
+  tmp$other_mean <- apply(mat_adj[rownames(tmp), samples_pos, drop = FALSE], 1, mean, na.rm = TRUE)
+  result <- rbind(result, tmp)
+
+  meta_cols <- fit$data[c(samples_pos, samples_neg),, drop = FALSE] # select relevant metadata
+  ann_colors <- list(Var1 = c("yellow", "black", "purple"), # should map to the combi_var
+                     Var2 = c("red", "lightyellow", "blue"), # should map to first rand var
+                     Var3 = c("#1B9E77", "#D95F02", "#7570B3", "#E7298A", "#66A61E"))
+  vars_to_color <- c(combi_varname, rand_vars)
+  names(ann_colors)[1:length(vars_to_color)] <- vars_to_color
+  for (data_col in colnames(fit$data)) {
+    if (data_col == combi_varname) {
+      ann_colors[[data_col]] <- colorRampPalette(ann_colors[[data_col]])(length(c(this_c_pos, this_c_neg)))
+      names(ann_colors[[data_col]]) <- gsub(paste0("^", combi_varname), "", c(this_c_pos, this_c_neg))
+    } else if (data_col %in% rand_vars) {
+      ann_colors[[data_col]] <- colorRampPalette(ann_colors[[data_col]])(length(unique(fit$data[c(samples_neg, samples_pos),data_col])))
+      names(ann_colors[[data_col]]) <- unique(as.character(fit$data[c(samples_neg, samples_pos),data_col]))
+    }
+  }
+
+  accepted_targets_tmp <- tmp[which(!tmp$CodeClass %in% c("Positive", "Negative")),]
+  accepted_targets_tmp$labels <- rownames(accepted_targets_tmp)
+  accepted_targets_tmp$labels[which(accepted_targets_tmp$adj.P.Val < 0.25)] <- paste0(accepted_targets_tmp$labels[which(accepted_targets_tmp$adj.P.Val < 0.25)], " *")
+  accepted_targets_tmp$labels[which(accepted_targets_tmp$adj.P.Val < 0.05)] <- paste0(accepted_targets_tmp$labels[which(accepted_targets_tmp$adj.P.Val < 0.05)], "*")
+  mat_adj_tmp <- mat_adj[rownames(accepted_targets_tmp)[1:10], c(samples_pos, samples_neg), drop = FALSE] # subset mat_adj for samples in the current contrast
+  meta_cols <- fit$data[c(samples_pos, samples_neg),, drop = FALSE] # select relevant metadata
+
+  hmap_tmp <- seriation::hmap(mat_adj_tmp, scale = "row") # , keep.dendro = TRUE
+  hmaps[[cnl]] <- ggplotify::as.ggplot(pheatmap(mat_adj_tmp, annotation_col = meta_cols, kmeans_k = NA, cluster_rows = hmap_tmp$o[[1]], cluster_cols = hmap_tmp$o[[2]], scale = "row", legend = TRUE, annotation_legend = TRUE, labels_row = accepted_targets_tmp$labels[1:10], main = paste0("top-10 genes", ifelse(params_random_var == "", "", ", random effects removed")), annotation_colors = ann_colors, silent = TRUE)) #
+
+}
+
+
+```
+
+## Differential-expression outputs
+
+Contrast tables, heatmaps, scatter plots and volcano plots are written to the configured results directory.
+
+```{r de-outputs}
+up_ns_down_colours <- c("up" = "red", "ns" = "grey", "dn" = "#004080")
+
+library(ggrepel)
+scatterplot <- function() {
+  line_size <- 0.35
+  point_size <- 0.3 # default 0.3
+  p <- ggplot() + theme_classic(base_size = 8) +
+    geom_point(data=no_tips_table[no_tips_table$sig == "ns",],
+               mapping=aes(x = ref_mean, y = other_mean, color = sig),
+               shape = 16, size = point_size) +
+    geom_point(data=no_tips_table[no_tips_table$sig != "ns",],
+               mapping=aes(x = ref_mean, y = other_mean, color = sig),
+               shape = 16, size = point_size) +
+    geom_point(data=tooltip_table[tooltip_table$sig == "ns",], mapping=aes(x = ref_mean, y = other_mean, color = sig), shape = 16, size = point_size) + #, label = symbol, label2 = log2FoldChange, label3 = pval), shape = 16, size = point_size) +
+    geom_point(data=tooltip_table[tooltip_table$sig != "ns",], mapping=aes(x = ref_mean, y = other_mean, color = sig), shape = 16, size = point_size) + #, label = symbol, label2 = log2FoldChange, label3 = pval), shape = 16, size = point_size) +
+    geom_text_repel(data=no_tips_table, aes(x = ref_mean, y = other_mean, label = symbol), size = 1.0, segment.size = 0.18, box.padding = 0, point.padding = 0, force = 0.05, min.segment.length = 0.2, max.overlaps = 20) + # segment.size is line thickness in mm
+    scale_x_continuous(expand = expansion(c(0.01, 0.05))) + scale_y_continuous(expand = expansion(c(0.01, 0.05))) +
+    {if (use_log_cts) list(scale_x_log10(), scale_y_log10())} +
+    theme_classic(base_size = 8) +
+    scale_color_manual(values = up_ns_down_colours) +
+    xlab(paste0(contrast_split[2]," expression (log2 counts)")) + ylab(paste0(contrast_split[1], " expression (log2 counts)")) +
+    ggtitle(paste0(this_subset, " ", this_contrast)) +
+    theme(strip.background = element_blank(),
+          plot.margin=unit(c(0.15,0.25,0.05,0.05), "cm"),
+          plot.title = element_text(size = 8),
+          legend.position = "none",
+          axis.line       = element_line(linewidth = line_size),
+          axis.ticks.x    = element_line(linewidth = line_size),
+          axis.ticks.y    = element_line(linewidth = line_size),
+          axis.line.y     = element_line(linewidth = line_size),
+          axis.line.x     = element_line(linewidth = line_size)) #+
+  return(p)
+}
+
+volcanoplot <- function() { # use variables in the environment
+  line_size <- 0.35
+  point_size <- 0.3 # default 0.3
+  p <- ggplot() +
+    geom_point(data=no_tips_table[no_tips_table$sig == "ns",],
+               mapping=aes(x = log2FoldChange, y = -log10(pval), color = sig),
+               shape = 16, size = point_size) +
+    geom_point(data=no_tips_table[no_tips_table$sig != "ns",],
+               mapping=aes(x = log2FoldChange, y = -log10(pval), color = sig),
+               shape = 16, size = point_size) +
+    geom_point(data=tooltip_table, mapping=aes(x = log2FoldChange, y = -log10(pval), color = sig), shape = 16, size = point_size) + #, label = symbol, label2 = log2FoldChange, label3 = pval), shape = 16, size = 3) +
+    geom_text_repel(data=no_tips_table, aes(x = log2FoldChange, y = -log10(pval), label = symbol), size = 1.0, segment.size = 0.18, box.padding = 0, point.padding = 0, force = 0.05, min.segment.length = 0.2, max.overlaps = 20) + # segment.size is line thickness in mm
+    scale_x_continuous(expand = expansion(c(0.05, 0.05))) + scale_y_continuous(expand = expansion(c(0, 0.05))) +
+    theme_classic(base_size = 8) +
+    scale_color_manual(values = up_ns_down_colours) +
+    xlab("log2 fold change") + ylab("-log10(p)") +
+    ggtitle(paste0(this_subset, " ", this_contrast)) +
+    theme(strip.background = element_blank(),
+          plot.margin=unit(c(0.15,0.25,0.05,0.05), "cm"),
+          plot.title = element_text(size = 8),
+          legend.position = "none",
+          axis.line       = element_line(linewidth = line_size),
+          axis.ticks.x    = element_line(linewidth = line_size),
+          axis.ticks.y    = element_line(linewidth = line_size),
+          axis.line.y     = element_line(linewidth = line_size),
+          axis.line.x     = element_line(linewidth = line_size))
+  return(p)
+}
+
+use_log_cts <- FALSE # specify this for scatterplot. If the counts are log transformed (e.g. from dream analysis), don't further log-transform the axis
+pdf(paste0(params_out_dir, "/de_plots.pdf"), height = 2, width = 2)
+de_plots_dev <- dev.cur()
+pdf(paste0(params_out_dir, "/de_heats.pdf"), height = 10, width = 10)
+h_plots_dev <- dev.cur()
+xlsx_tt <- list()
+for (this_subset in unique(result$other_factor_subset)) {
+  de_results <- result[which(result$other_factor_subset == this_subset),]
+  dev.set(h_plots_dev)
+  print(hmaps[[this_subset]])
+  dev.set(de_plots_dev)
+  der <- de_results
+  der$pval <- der$trt_p
+  der$symbol <- der$target
+  der$log2FoldChange <- der$log2FC
+  der$trt_padj <- der$adj.P.Val
+  der$sig <- "ns"
+  der$sig[which(der$trt_padj < 0.05 & der$log2FC > 0)] <- "up"
+  der$sig[which(der$trt_padj < 0.05 & der$log2FC < 0)] <- "dn"
+  der_end_ctl <- subset(der, CodeClass %in% c("Endogenous", "Control")) #only plot endogenous and controls, not negative and positive controls
+  no_tips_table <- subset(der_end_ctl, sig != "ns")
+  tooltip_table <- der_end_ctl #subset(der, sig != "ns")
+  plot_table <- subset(der_end_ctl, sig != "ns")
+  de_file_name <- paste0(params_out_dir, "/de_table_",gsub(":", "", this_subset),".txt") # do this before we mess with this_subset and this_contrast
+  this_contrast <- ""
+  contrast_split <- ""
+  if (grepl(":", this_subset)) {
+    this_contrast <- unlist(strsplit(this_subset, ":"))[2]
+    contrast_split <- unlist(strsplit(this_contrast, "-"))
+  } else {
+    contrast_split <- c("", "")
+  }
+  this_subset0 <- this_subset
+  this_subset <- if (grepl(":", this_subset)) unlist(strsplit(this_subset, ":"))[1] else this_subset
+  pSca <- scatterplot()
+  print(pSca)
+  pVol <- volcanoplot()
+  print(pVol)
+  der <- der %>% select(-AveExpr, -other_factor_subset, -trt_p, -log2FC, -target, -pval, -symbol, -log2FoldChange, -trt_padj)
+  xlsx_tt[[this_subset0]] <- der
+}
+dev.off(h_plots_dev)
+dev.off(de_plots_dev)
+names(xlsx_tt) <- gsub(":", " ", names(xlsx_tt))
+openxlsx::write.xlsx(xlsx_tt, file = paste0(params_out_dir, "/de_tables.xlsx"))
+
+```
+
+
+## Saved analysis state
+
+```{r save-state, include=FALSE}
+analysis_rda <- file.path(params_out_dir, "geomx_ncounter_analysis.rda")
+save(list = setdiff(ls(), "params"), file = analysis_rda)
+```
+
+The reusable analysis state was saved to `r analysis_rda`.
+
+## Session information
+
+```{r session-info}
+print(sessionInfo())
+if (length(warnings())) print(warnings())
+```
