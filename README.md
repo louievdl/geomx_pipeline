@@ -6,3 +6,21 @@ This pipeline depends on several things:
 - a suitable apptainer/singularity image (see docker_rstudio_desktop on my GitHub) containing R and required libraries, in a directory called 'images', which should be next to this pipeline directory
 - enrichment analysis child documents from enrichment_children on my GitHub
 
+## Disclaimer of testing and warranty
+
+This software has been refactored/reorganised from a functioning pipeline implemented at the [Centre for Genome-Enabled Biology and Medicine](https://www.abdn.ac.uk/genomics) and has not undergone full testing. It is supplied “as is”, without representations or warranties of any kind, whether express or implied.
+
+In particular, no assurance is provided that the software:
+
+* reproduces the outputs of an earlier implementation;
+* functions correctly in a particular HPC, container, Conda, R, Python, Perl, Slurm, Snakemake, Singularity, or Apptainer environment;
+* is compatible with current versions of its dependencies;
+* handles every valid or malformed input correctly;
+* implements every statistical or bioinformatic procedure appropriately for a particular dataset; or
+* is suitable for clinical, diagnostic, regulatory, publication, or production use.
+
+Any syntax checks, parsing checks, or limited structural inspections reported during refactoring should not be interpreted as evidence that the full workflow has been tested.
+
+Users are responsible for reviewing and validating the software, its parameters, intermediate files, results, and scientific assumptions before relying on its outputs. To the fullest extent permitted by applicable law, the authors and contributors accept no liability for loss, damage, erroneous results, data loss, interrupted analysis, or other consequences arising from use of the software.
+
+
